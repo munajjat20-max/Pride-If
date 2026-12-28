@@ -43,6 +43,8 @@ pub fn run() {
             commands::social::list_notifications,
             commands::social::mark_notifications_read,
             commands::social::trigger_event,
+            commands::social::get_active_scenario,
+            commands::social::propose_user_event,
             commands::clock::get_clock,
             commands::clock::advance_time,
             commands::clock::sleep_to_morning,
@@ -73,6 +75,8 @@ pub fn run() {
             commands::settings::pick_gguf_model,
             commands::settings::load_embedded_gguf,
             commands::settings::unload_embedded_gguf,
+            commands::settings::get_player_persona,
+            commands::settings::save_player_persona,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Status Local");

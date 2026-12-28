@@ -1,4 +1,4 @@
-﻿//! Loci-style embedded GGUF backend bridge over a Tauri v2 Android mobile plugin
+//! Loci-style embedded GGUF backend bridge over a Tauri v2 Android mobile plugin
 //! (`com.nazif.statuslocal.LocalLlamaPlugin` -> JNI `libllama_jni.so` -> `llama.cpp`).
 //!
 //! On Android, the plugin is registered in `lib.rs` via `local_gguf::init_plugin()`.
@@ -176,4 +176,23 @@ pub fn generate_with_embedded_gguf(
     let _ = mobile::load_model(path, settings.n_ctx, 4)?;
     let prompt = build_qwen3_non_thinking_prompt(system_prompt, user_prompt);
     mobile::generate(&prompt, max_tokens, settings.temperature)
+}
+
+pub fn generate_with_prebuilt_prompt(
+    settings: &EngineSettings,
+    prompt: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let path = settings.gguf_model_path.trim();
+    if path.is_empty() {
+        return Err("GGUF model path is empty".to_string());
+    }
+    if !is_embedded_enabled() {
+        return Err("Native JNI bridge is Android-only; falling back to offline_sim.".to_string());
+    }
+    if !std::path::Path::new(path).exists() {
+        return Err(format!("GGUF file not found: {path}"));
+    }
+    let _ = mobile::load_model(path, settings.n_ctx, 4)?;
+    mobile::generate(prompt, max_tokens, settings.temperature)
 }

@@ -7,6 +7,7 @@ use crate::ai::grammars::{
     SOCIAL_POST_GBNF,
 };
 use crate::ai::local_gguf;
+use crate::ai::qwen_template::build_qwen3_multiturn_prompt;
 use crate::ai::validate::{
     clamp_f64, clamp_i64, extract_json_object, extract_json_value, normalize_mood,
     strip_think_blocks, truncate_chars,
@@ -126,37 +127,51 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
     let mult = difficulty_multiplier(input.difficulty);
 
     if settings.mode == "local_http" || settings.mode == "embedded_gguf" {
-        let system_prompt = format!(
-            "You are {} (@{}), {}. Story: {}. Bio: {}. Behavior: {}. Reply in character as a concise text message (1-3 short sentences, no roleplay asterisks). Respond ONLY as JSON with keys: reply, affinity_delta (-15..15), trust_delta (-15..15), tension_delta (-15..15), aura_delta (-5..5), humor_delta (-5..5), mood (neutral|happy|flirty|annoyed|angry|nervous|sad|smug|sleepy), importance (1..10), new_memory (1 concise 3rd-person sentence).",
-            input.npc_name, input.npc_handle, input.npc_gender, input.story_title, input.npc_desc, input.npc_behavior
-        );
         let asleep_note = if input.was_asleep_breakthrough {
-            " You were just woken up late at night by this message."
+            " You were just woken up late at night."
         } else {
             ""
         };
-        let user_prompt = format!(
-            "Time: {} ({}, {}).{} Relation to @{}: {} (affinity {}, trust {}). Player view: {}.\nRelevant memories:\n{}\nRecent thread:\n{}\nLatest message from @{}: \"\"\"{}\"\"\"",
-            input.clock.display_label,
-            input.clock.slot_name,
-            input.clock.weather,
-            asleep_note,
-            input.player_handle,
-            input.relation_label,
-            input.affinity,
-            input.trust,
-            input.player_view,
-            input.memories_block,
-            input.recent_history,
-            input.player_handle,
-            input.player_message
+        let system_prompt = format!(
+            "You are {} (@{}), {}. Story: {}. Bio: {}. Personality: {}. Relation to @{}: {} (affinity {}, trust {}). Player view: {}. Time: {} ({}, {}).{}\nRelevant memories:\n{}\nRULES: Always respond directly to what @{} JUST said in their latest message. Never repeat your earlier replies word-for-word. Stay in character as a natural 1-3 sentence text message (no asterisks). Respond ONLY as JSON with keys: reply, affinity_delta (-15..15), trust_delta (-15..15), tension_delta (-15..15), aura_delta (-5..5), humor_delta (-5..5), mood (neutral|happy|flirty|annoyed|angry|nervous|sad|smug|sleepy), importance (1..10), new_memory (1 concise 3rd-person sentence).",
+            input.npc_name, input.npc_handle, input.npc_gender, input.story_title, input.npc_desc, input.npc_behavior,
+            input.player_handle, input.relation_label, input.affinity, input.trust, input.player_view,
+            input.clock.display_label, input.clock.slot_name, input.clock.weather, asleep_note,
+            input.memories_block, input.player_handle
         );
 
+        // Parse recent thread into true alternating (is_assistant, content) turns
+        let npc_prefix = format!("{}: ", input.npc_name);
+        let mut turns: Vec<(bool, String)> = Vec::new();
+        for line in input.recent_history.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(&npc_prefix) {
+                turns.push((true, rest.trim().to_string()));
+            } else if let Some((_who, rest)) = trimmed.split_once(": ") {
+                turns.push((false, rest.trim().to_string()));
+            }
+        }
+        // Drop trailing copy of the player's latest message so it isn't duplicated
+        if let Some((false, last_msg)) = turns.last() {
+            if last_msg.trim() == input.player_message.trim() {
+                turns.pop();
+            }
+        }
+
+        let user_prompt = format!(
+            "Recent thread:\n{}\nLatest message from @{}: \"\"\"{}\"\"\"",
+            input.recent_history, input.player_handle, input.player_message
+        );
+        let prebuilt_multiturn = build_qwen3_multiturn_prompt(&system_prompt, &turns, input.player_message);
         let mut last_err = None;
+        let mut raw_text_fallback: Option<(String, String, Option<u64>)> = None;
         for attempt in 0..2 {
             let temp_override = if attempt == 1 { Some(0.35) } else { None };
             let (res, source, latency) =
-                dispatch_llm(settings, &system_prompt, &user_prompt, DM_REPLY_GBNF, 280, temp_override);
+                if settings.mode == "embedded_gguf" { let start = Instant::now(); let r = local_gguf::generate_with_prebuilt_prompt(settings, &prebuilt_multiturn, 220); (r, "embedded_gguf".to_string(), Some(start.elapsed().as_millis() as u64)) } else { dispatch_llm(settings, &system_prompt, &user_prompt, DM_REPLY_GBNF, 220, temp_override) };
             match res {
                 Ok(raw) => {
                     if let Some(obj) = extract_json_object(&raw) {
@@ -187,6 +202,12 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
                             };
                         }
                     }
+                    let cleaned = strip_think_blocks(&raw)
+                        .trim_matches(|c: char| c == '`' || c.is_whitespace())
+                        .to_string();
+                    if !cleaned.is_empty() && !cleaned.starts_with('{') && raw_text_fallback.is_none() {
+                        raw_text_fallback = Some((truncate_chars(&cleaned, 440), source, latency));
+                    }
                     last_err = Some("Model returned non-JSON or missing 'reply' key".to_string());
                 }
                 Err(e) => {
@@ -194,6 +215,21 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
                     break;
                 }
             }
+        }
+
+        if let Some((plain_reply, source, latency)) = raw_text_fallback {
+            return DmGenOutput {
+                reply: plain_reply,
+                affinity_delta: (1.0 * mult).round() as i64,
+                trust_delta: (1.0 * mult).round() as i64,
+                tension_delta: 0,
+                aura_delta: 0.2,
+                humor_delta: 0.1,
+                mood: "neutral".to_string(),
+                importance: 4,
+                new_memory: format!("{} replied to @{} in DMs.", input.npc_name, input.player_handle),
+                meta: GenMeta { source, latency_ms: latency, error: last_err },
+            };
         }
 
         let (reply, aff, trust, tension, aura, humor, mood, imp, mem) = offline_generate_dm_reply(
@@ -962,4 +998,241 @@ fn offline_generate_cast(genre: &str, count: usize, seed_offset: usize) -> Vec<G
             }
         })
         .collect()
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ScriptedEventDraft {
+    pub day_offset: i64,
+    pub hour: i64,
+    pub title: String,
+    pub description: String,
+    pub location: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UserEventEvaluation {
+    pub verdict: String, // "accepted" | "adapted" | "pivoted"
+    pub director_note: String,
+    pub final_title: String,
+    pub final_description: String,
+    pub pivot_updates: Vec<(i64, String, String)>, // (event_id, new_title, new_desc)
+    pub source: String,
+}
+
+pub fn generate_ten_day_script(
+    settings: &EngineSettings,
+    story_title: &str,
+    story_desc: &str,
+    genre: &str,
+    cast_names: &[String],
+) -> Vec<ScriptedEventDraft> {
+    if settings.mode == "local_http" || settings.mode == "embedded_gguf" {
+        let sys = "You are a narrative director for a social story game. Respond ONLY as a JSON array of 6 upcoming story events spread across Days 1 to 10. Each object must have: day_offset (integer 0..9), hour (integer 8..22), title (short catchy event name), description (1 vivid sentence about what happens), location (short place name).";
+        let usr = format!(
+            "Story: {} ({}). Premise: {}. Cast: {}. Write a 10-day escalating arc of social scenarios, twists, and meetups.",
+            story_title,
+            genre,
+            story_desc,
+            if cast_names.is_empty() { "the cast".to_string() } else { cast_names.join(", ") }
+        );
+        let (res, _, _) = dispatch_llm(settings, sys, &usr, "root ::= .*", 520, Some(0.8));
+        if let Ok(raw) = res {
+            if let Some(Value::Array(arr)) = extract_json_value(&raw) {
+                let mut out = Vec::new();
+                for item in arr.into_iter().take(8) {
+                    let title = truncate_chars(item["title"].as_str().unwrap_or(""), 60);
+                    let description = truncate_chars(item["description"].as_str().unwrap_or(""), 180);
+                    if title.is_empty() || description.is_empty() {
+                        continue;
+                    }
+                    let day_offset = clamp_i64(item["day_offset"].as_i64().unwrap_or(out.len() as i64 + 1), 0, 9);
+                    let hour = clamp_i64(item["hour"].as_i64().unwrap_or(17), 7, 23);
+                    let location = truncate_chars(item["location"].as_str().unwrap_or("Downtown"), 40);
+                    out.push(ScriptedEventDraft {
+                        day_offset,
+                        hour,
+                        title,
+                        description,
+                        location: if location.is_empty() { "Main Hub".into() } else { location },
+                    });
+                }
+                if out.len() >= 3 {
+                    out.sort_by_key(|e| (e.day_offset, e.hour));
+                    return out;
+                }
+            }
+        }
+    }
+
+    let c1 = cast_names.first().cloned().unwrap_or_else(|| "the group".into());
+    let c2 = cast_names.get(1).cloned().unwrap_or_else(|| c1.clone());
+    vec![
+        ScriptedEventDraft {
+            day_offset: 0,
+            hour: 16,
+            title: format!("{} Kickoff Meetup", truncate_chars(story_title, 28)),
+            description: format!("Everyone crosses paths after the first rush — {} is already stirring the timeline.", c1),
+            location: "Main Courtyard".into(),
+        },
+        ScriptedEventDraft {
+            day_offset: 1,
+            hour: 19,
+            title: "Group Chat Leak".into(),
+            description: format!("A screenshot starts making the rounds and {} wants to know whose side you're on.", c2),
+            location: "Online / Feed".into(),
+        },
+        ScriptedEventDraft {
+            day_offset: 3,
+            hour: 20,
+            title: "Late-Night Hangout".into(),
+            description: format!("An unplanned hangout turns into honest confessions after dark with {}.", c1),
+            location: "Rooftop Cafe".into(),
+        },
+        ScriptedEventDraft {
+            day_offset: 5,
+            hour: 15,
+            title: "Public Rivalry Flare-Up".into(),
+            description: format!("Tension boils over in front of everyone — {} posts something impossible to ignore.", c2),
+            location: "Central Plaza".into(),
+        },
+        ScriptedEventDraft {
+            day_offset: 7,
+            hour: 21,
+            title: "Secret Invitation".into(),
+            description: format!("{} sends a private invite that could shift every alliance in {}.", c1, truncate_chars(story_title, 24)),
+            location: "After-Hours Lounge".into(),
+        },
+        ScriptedEventDraft {
+            day_offset: 9,
+            hour: 19,
+            title: "Day 10 Turning Point".into(),
+            description: "All the rumors, alliances, and choices from the past ten days collide in one night.".into(),
+            location: "Main Venue".into(),
+        },
+    ]
+}
+
+pub fn evaluate_user_event(
+    settings: &EngineSettings,
+    story_title: &str,
+    story_desc: &str,
+    current_day: i64,
+    event_title: &str,
+    event_desc: &str,
+    upcoming_events: &[(i64, String, String)],
+) -> UserEventEvaluation {
+    if settings.mode == "local_http" || settings.mode == "embedded_gguf" {
+        let upcoming_block = if upcoming_events.is_empty() {
+            "(none)".to_string()
+        } else {
+            upcoming_events
+                .iter()
+                .map(|(id, t, d)| format!("#{id}: {t} — {d}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let sys = "You are the AI Story Director. The player wants to add a custom event to the story. Decide if it fits naturally ('accepted'), needs a minor grounding tweak to fit the world ('adapted'), or creates a major plot twist that reshapes upcoming events ('pivoted'). Respond ONLY as JSON with keys: verdict (accepted|adapted|pivoted), director_note (1 short sentence explaining how the story adapts), final_title, final_description, pivot_updates (array of {id, title, description} for any upcoming events you want to rewrite to follow the player's flow, or empty array).";
+        let usr = format!(
+            "Story: {} — {}\nCurrent Day: {}\nPlayer proposed event: {} — {}\nUpcoming scripted events:\n{}",
+            story_title, story_desc, current_day, event_title, event_desc, upcoming_block
+        );
+        let (res, source, _) = dispatch_llm(settings, sys, &usr, "root ::= .*", 320, Some(0.6));
+        if let Ok(raw) = res {
+            if let Some(obj) = extract_json_object(&raw) {
+                let raw_verdict = obj["verdict"].as_str().unwrap_or("accepted").to_ascii_lowercase();
+                let verdict = match raw_verdict.as_str() {
+                    "adapted" => "adapted",
+                    "pivoted" => "pivoted",
+                    _ => "accepted",
+                }
+                .to_string();
+                let director_note = truncate_chars(
+                    obj["director_note"]
+                        .as_str()
+                        .unwrap_or("Integrated into the active story timeline."),
+                    200,
+                );
+                let final_title = truncate_chars(
+                    obj["final_title"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(event_title),
+                    64,
+                );
+                let final_description = truncate_chars(
+                    obj["final_description"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(event_desc),
+                    220,
+                );
+                let mut pivot_updates = Vec::new();
+                if let Some(arr) = obj.get("pivot_updates").and_then(|v| v.as_array()) {
+                    for p in arr.iter().take(4) {
+                        if let Some(id) = p["id"].as_i64() {
+                            let nt = truncate_chars(p["title"].as_str().unwrap_or(""), 64);
+                            let nd = truncate_chars(p["description"].as_str().unwrap_or(""), 180);
+                            if !nt.is_empty() && !nd.is_empty() {
+                                pivot_updates.push((id, nt, nd));
+                            }
+                        }
+                    }
+                }
+                return UserEventEvaluation {
+                    verdict,
+                    director_note,
+                    final_title,
+                    final_description,
+                    pivot_updates,
+                    source,
+                };
+            }
+        }
+    }
+
+    // Smart deterministic reconciliation when offline or fallback
+    let lower = format!("{} {}", event_title, event_desc).to_ascii_lowercase();
+    let big_twist = lower.contains("expel")
+        || lower.contains("fight")
+        || lower.contains("reveal")
+        || lower.contains("party")
+        || lower.contains("leave")
+        || lower.contains("secret")
+        || lower.contains("breakup")
+        || lower.contains("fire")
+        || lower.contains("attack");
+
+    if big_twist && !upcoming_events.is_empty() {
+        let mut updates = Vec::new();
+        if let Some((first_id, first_title, _)) = upcoming_events.first() {
+            updates.push((
+                *first_id,
+                format!("Fallout: {}", truncate_chars(event_title, 42)),
+                format!(
+                    "Everyone is still reeling from '{}' — '{}' now centers on dealing with the aftermath.",
+                    truncate_chars(event_title, 42),
+                    truncate_chars(first_title, 36)
+                ),
+            ));
+        }
+        UserEventEvaluation {
+            verdict: "pivoted".into(),
+            director_note: format!(
+                "Accepted & pivoted the upcoming timeline so the cast reacts directly to '{}'.",
+                truncate_chars(event_title, 48)
+            ),
+            final_title: truncate_chars(event_title, 64),
+            final_description: truncate_chars(event_desc, 220),
+            pivot_updates: updates,
+            source: "offline_sim".into(),
+        }
+    } else {
+        UserEventEvaluation {
+            verdict: "accepted".into(),
+            director_note: format!(
+                "Fits right into {} — added to the active story flow.",
+                truncate_chars(story_title, 36)
+            ),
+            final_title: truncate_chars(event_title, 64),
+            final_description: truncate_chars(event_desc, 220),
+            pivot_updates: Vec::new(),
+            source: "offline_sim".into(),
+        }
+    }
 }

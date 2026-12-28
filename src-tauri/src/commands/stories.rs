@@ -387,15 +387,28 @@ pub fn initialize_story_db(
     }
 
     let participants = serde_json::to_string(&first_npc_id.iter().cloned().collect::<Vec<_>>())?;
-    conn.execute(
-        "INSERT INTO scheduled_events (title, description, location, trigger_at_min, participants_json, is_fired)
-         VALUES (?1,?2,'Main Courtyard',510,?3,0)",
-        params![
-            format!("{} Meetup", payload.title.trim()),
-            format!("Everyone crosses paths after the first rush — {} will be there.", npc_ref),
-            participants
-        ],
-    )?;
+    let cast_names: Vec<String> = payload
+        .characters
+        .iter()
+        .map(|c| c.name.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let script_settings = crate::models::EngineSettings::default();
+    let ten_day_script = crate::ai::engine::generate_ten_day_script(
+        &script_settings,
+        payload.title.trim(),
+        payload.description.trim(),
+        payload.genre.trim(),
+        &cast_names,
+    );
+    for ev in ten_day_script {
+        let trigger_min = (ev.day_offset * 1440) + (ev.hour * 60);
+        conn.execute(
+            "INSERT INTO scheduled_events (title, description, location, trigger_at_min, participants_json, is_fired)
+             VALUES (?1,?2,?3,?4,?5,0)",
+            params![ev.title, ev.description, ev.location, trigger_min, participants],
+        )?;
+    }
 
     conn.execute(
         "INSERT INTO story_recap (beat_id, game_day, game_time_label, created_at_min, bullet_text)

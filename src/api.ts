@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ActiveScenarioView,
   ActivityLogItem,
   ArcStateView,
   BeatView,
@@ -17,6 +18,8 @@ import type {
   MemoryItemView,
   ModelStatus,
   PickedModelResult,
+  PlayerPersona,
+  ProposeEventResult,
   NotificationView,
   PostActionResult,
   PostView,
@@ -101,6 +104,10 @@ export const api = {
   pickGgufModel: () => invoke<PickedModelResult>("pick_gguf_model"),
   loadEmbeddedGguf: () => invoke<ModelStatus>("load_embedded_gguf"),
   unloadEmbeddedGguf: () => invoke<ModelStatus>("unload_embedded_gguf"),
+  getPlayerPersona: () => invoke<PlayerPersona>("get_player_persona"),
+  savePlayerPersona: (persona: PlayerPersona) => invoke<PlayerPersona>("save_player_persona", { persona }),
+  getActiveScenario: () => invoke<ActiveScenarioView>("get_active_scenario"),
+  proposeUserEvent: (title: string, description: string, when: string, location?: string) => invoke<ProposeEventResult>("propose_user_event", { title, description, when, location }),
 };
 
 export function formatCount(n: number): string {

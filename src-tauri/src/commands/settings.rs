@@ -1,4 +1,4 @@
-﻿use std::collections::HashSet;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -304,4 +304,55 @@ pub fn unload_embedded_gguf(state: State<'_, AppState>) -> AppResult<ModelStatus
         coord.set_unloaded();
     }
     Ok(compute_status(&state, &settings))
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PlayerPersona {
+    pub name: String,
+    pub handle: String,
+    pub gender_type: String,
+    pub behavior: String,
+    pub description: String,
+    pub starting_followers: i64,
+}
+
+impl Default for PlayerPersona {
+    fn default() -> Self {
+        Self {
+            name: "You".to_string(),
+            handle: "player".to_string(),
+            gender_type: "Male".to_string(),
+            behavior: "Calm, sharp, observant".to_string(),
+            description: "Just arrived and already getting noticed.".to_string(),
+            starting_followers: 1500,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_player_persona(state: State<'_, AppState>) -> AppResult<PlayerPersona> {
+    let path = state.data_dir.join("player_persona.json");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(p) = serde_json::from_str::<PlayerPersona>(&raw) {
+            return Ok(p);
+        }
+    }
+    Ok(PlayerPersona::default())
+}
+
+#[tauri::command]
+pub fn save_player_persona(state: State<'_, AppState>, persona: PlayerPersona) -> AppResult<PlayerPersona> {
+    let clean = PlayerPersona {
+        name: if persona.name.trim().is_empty() { "You".into() } else { persona.name.trim().to_string() },
+        handle: persona.handle.trim().trim_start_matches('@').to_string(),
+        gender_type: if persona.gender_type.trim().is_empty() { "Male".into() } else { persona.gender_type.trim().to_string() },
+        behavior: persona.behavior.trim().to_string(),
+        description: persona.description.trim().to_string(),
+        starting_followers: persona.starting_followers.max(0),
+    };
+    let path = state.data_dir.join("player_persona.json");
+    let json = serde_json::to_string_pretty(&clean)
+        .map_err(|e| AppError::Engine(format!("Serialize persona failed: {e}")))?;
+    std::fs::write(path, json)
+        .map_err(|e| AppError::Engine(format!("Save persona failed: {e}")))?;
+    Ok(clean)
 }

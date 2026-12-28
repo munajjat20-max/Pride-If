@@ -381,3 +381,30 @@ export interface GeneratedCastMember {
   social_standing: string;
   secret_fact?: string | null;
 }
+export interface PlayerPersona {
+  name: string;
+  handle: string;
+  gender_type: string;
+  behavior: string;
+  description: string;
+  starting_followers: number;
+}
+
+export interface ActiveScenarioView {
+  clock: ClockState;
+  active_beat_title: string;
+  active_beat_objective: string;
+  active_event?: ScheduledEventView | null;
+  upcoming_events: ScheduledEventView[];
+  online_npc_count: number;
+}
+
+export interface ProposeEventResult {
+  verdict: "accepted" | "adapted" | "pivoted" | string;
+  director_note: string;
+  final_title: string;
+  final_description: string;
+  pivoted_count: number;
+  fired_now: boolean;
+  engine_source: string;
+}

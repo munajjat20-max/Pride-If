@@ -913,7 +913,7 @@ pub fn send_dm(
             });
         }
 
-        let scored = retrieve_scored_memories(conn, &npc_id, &clean_text, clock.elapsed_minutes, 5)?;
+        let scored = retrieve_scored_memories(conn, &npc_id, &clean_text, clock.elapsed_minutes, 8)?;
         let memories_block = format_memories_for_prompt(&scored);
         let first_mem_hint = scored.iter().find(|m| !m.is_pinned).map(|m| m.memory_text.clone());
 
@@ -921,7 +921,7 @@ pub fn send_dm(
         {
             let mut stmt = conn.prepare(
                 "SELECT c.name, m.content FROM dm_messages m JOIN characters c ON c.id = m.sender_id
-                 WHERE m.thread_id = ?1 ORDER BY m.id DESC LIMIT 6",
+                 WHERE m.thread_id = ?1 ORDER BY m.id DESC LIMIT 14",
             )?;
             let rows = stmt.query_map(params![thread_id], |r| {
                 Ok(format!("{}: {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -1306,5 +1306,270 @@ pub fn trigger_event(
         post,
         engine_source,
         beat_advanced_to,
+    })
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ActiveScenarioView {
+    pub clock: crate::models::ClockState,
+    pub active_beat_title: String,
+    pub active_beat_objective: String,
+    pub active_event: Option<crate::models::ScheduledEventView>,
+    pub upcoming_events: Vec<crate::models::ScheduledEventView>,
+    pub online_npc_count: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProposeEventResult {
+    pub verdict: String,
+    pub director_note: String,
+    pub final_title: String,
+    pub final_description: String,
+    pub pivoted_count: i64,
+    pub fired_now: bool,
+    pub engine_source: String,
+}
+
+#[tauri::command]
+pub fn get_active_scenario(state: State<'_, AppState>) -> AppResult<ActiveScenarioView> {
+    let guard = state
+        .active
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let conn = &active.conn;
+    let clock = current_clock(conn)?;
+
+    let (active_beat_title, active_beat_objective): (String, String) = conn
+        .query_row(
+            "SELECT title, objective_text FROM beats WHERE status = 'active' LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or_else(|_| ("Opening Act".into(), "Explore the feed and start conversations.".into()));
+
+    let active_event = conn
+        .query_row(
+            "SELECT id, title, description, location, trigger_at_min, is_fired
+             FROM scheduled_events WHERE is_fired = 1 ORDER BY trigger_at_min DESC, id DESC LIMIT 1",
+            [],
+            |r| {
+                let trig: i64 = r.get(4)?;
+                let day = (trig / 1440) + 1;
+                let h = (trig % 1440) / 60;
+                let m = trig % 60;
+                Ok(crate::models::ScheduledEventView {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    description: r.get(2)?,
+                    location: r.get(3)?,
+                    trigger_at_min: trig,
+                    trigger_label: format!("Day {day} · {:02}:{:02}", h, m),
+                    is_fired: r.get::<_, i64>(5)? == 1,
+                })
+            },
+        )
+        .ok();
+
+    let mut upcoming_events = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, title, description, location, trigger_at_min, is_fired
+             FROM scheduled_events WHERE is_fired = 0 ORDER BY trigger_at_min ASC LIMIT 6",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let trig: i64 = r.get(4)?;
+            let day = (trig / 1440) + 1;
+            let h = (trig % 1440) / 60;
+            let m = trig % 60;
+            Ok(crate::models::ScheduledEventView {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                description: r.get(2)?,
+                location: r.get(3)?,
+                trigger_at_min: trig,
+                trigger_label: format!("Day {day} · {:02}:{:02}", h, m),
+                is_fired: r.get::<_, i64>(5)? == 1,
+            })
+        })?;
+        for r in rows {
+            upcoming_events.push(r?);
+        }
+    }
+
+    let mut online_npc_count = 0i64;
+    {
+        let mut stmt = conn.prepare("SELECT id FROM characters WHERE is_player = 0")?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .filter_map(|x| x.ok())
+            .collect();
+        for id in ids {
+            let av = get_live_availability(conn, &id, &clock);
+            {
+                if av.availability == "online" {
+                    online_npc_count += 1;
+                }
+            }
+        }
+    }
+
+    Ok(ActiveScenarioView {
+        clock,
+        active_beat_title,
+        active_beat_objective,
+        active_event,
+        upcoming_events,
+        online_npc_count,
+    })
+}
+
+#[tauri::command]
+pub fn propose_user_event(
+    state: State<'_, AppState>,
+    title: String,
+    description: String,
+    location: Option<String>,
+    when: String, // "now" | "later_today" | "tomorrow"
+) -> AppResult<ProposeEventResult> {
+    let clean_title = title.trim().to_string();
+    let clean_desc = description.trim().to_string();
+    if clean_title.is_empty() {
+        return Err(AppError::Validation("Event title cannot be empty".into()));
+    }
+    let clean_loc = location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Main Hub")
+        .to_string();
+
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?
+        .clone();
+
+    let (story_title, story_desc, clock, upcoming, first_npc) = {
+        let guard = state
+            .active
+            .lock()
+            .map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+        let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+        let conn = &active.conn;
+        let clock = current_clock(conn)?;
+        let (st_title, st_desc): (String, String) = conn
+            .query_row("SELECT title, description FROM story_meta LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap_or_else(|_| ("Story".into(), String::new()));
+
+        let mut upcoming = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, description FROM scheduled_events WHERE is_fired = 0 ORDER BY trigger_at_min ASC LIMIT 5",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+            for r in rows {
+                upcoming.push(r?);
+            }
+        }
+
+        let first_npc: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, name FROM characters WHERE is_player = 0 ORDER BY rowid ASC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+
+        (st_title, st_desc, clock, upcoming, first_npc)
+    };
+
+    // Phase 2: AI evaluates whether the user's event fits or pivots the 10-day script
+    let eval = crate::ai::engine::evaluate_user_event(
+        &settings,
+        &story_title,
+        &story_desc,
+        clock.game_day,
+        &clean_title,
+        if clean_desc.is_empty() { &clean_title } else { &clean_desc },
+        &upcoming,
+    );
+
+    let fired_now = when == "now";
+    let trigger_min = match when.as_str() {
+        "now" => clock.elapsed_minutes,
+        "tomorrow" => ((clock.game_day) * 1440) + (16 * 60),
+        _ => clock.elapsed_minutes + 180,
+    };
+
+    // Phase 3: Commit event, apply any 10-day script pivots, and post live NPC reaction if now
+    let guard = state
+        .active
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let conn = &active.conn;
+
+    let participants = serde_json::to_string(&first_npc.as_ref().map(|(id, _)| vec![id.clone()]).unwrap_or_default())?;
+    conn.execute(
+        "INSERT INTO scheduled_events (title, description, location, trigger_at_min, participants_json, is_fired)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            eval.final_title,
+            eval.final_description,
+            clean_loc,
+            trigger_min,
+            participants,
+            if fired_now { 1 } else { 0 }
+        ],
+    )?;
+
+    let mut pivoted_count = 0i64;
+    for (eid, new_t, new_d) in &eval.pivot_updates {
+        let changed = conn.execute(
+            "UPDATE scheduled_events SET title = ?1, description = ?2 WHERE id = ?3 AND is_fired = 0",
+            params![new_t, new_d, eid],
+        )?;
+        pivoted_count += changed as i64;
+    }
+
+    if fired_now {
+        let actors = serde_json::to_string(&vec!["Story Event"])?;
+        conn.execute(
+            "INSERT INTO notifications (kind, actor_names_json, preview_text, game_day, game_time_label, created_at_min, is_read)
+             VALUES ('event', ?1, ?2, ?3, ?4, ?5, 0)",
+            params![
+                actors,
+                format!("{} — {}", eval.final_title, eval.final_description),
+                clock.game_day,
+                clock.display_label,
+                clock.elapsed_minutes
+            ],
+        )?;
+
+        if let Some((npc_id, npc_name)) = &first_npc {
+            let reaction_text = format!(
+                "Wait did everyone just hear about {}? {} ({})",
+                eval.final_title, eval.final_description, clean_loc
+            );
+            conn.execute(
+                "INSERT INTO posts (author_id, content, mood, topic_tag, game_day, game_time_label, created_at_min, likes_count, replies_count, reposts_count, is_player_liked, is_player_reposted, is_player_bookmarked)
+                 VALUES (?1, ?2, 'excited', 'Event', ?3, ?4, ?5, 14, 0, 2, 0, 0, 0)",
+                params![npc_id, reaction_text, clock.game_day, clock.display_label, clock.elapsed_minutes],
+            )?;
+            let _ = npc_name;
+        }
+    }
+
+    Ok(ProposeEventResult {
+        verdict: eval.verdict,
+        director_note: eval.director_note,
+        final_title: eval.final_title,
+        final_description: eval.final_description,
+        pivoted_count,
+        fired_now,
+        engine_source: eval.source,
     })
 }

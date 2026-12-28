@@ -68,7 +68,7 @@ export function ProfileScreen({
 
   return (
     <div className="flex h-full flex-col bg-[#101010]">
-      <div className="scroll-area flex-1 pb-8">
+      <div className="scroll-area flex-1 pb-28">
         {/* Subtle moody header banner fading to canvas */}
         <div
           className="relative flex items-start justify-between bg-gradient-to-b from-[#232730] via-[#151820] to-[#101010] px-4 pb-6"

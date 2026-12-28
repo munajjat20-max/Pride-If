@@ -1,4 +1,4 @@
-import { Bell, Home, MessageCircle, Search, Target, User } from "lucide-react";
+import { Bell, Compass, Home, MessageCircle, Search, User } from "lucide-react";
 
 export type HubTab = "home" | "search" | "profile";
 export type StoryTab = "feed" | "arc" | "messages" | "notifications" | "profile";
@@ -16,26 +16,35 @@ export function HubBottomNav({
     { id: "profile", label: "Profile", Icon: User },
   ];
   return (
-    <nav
-      className="flex shrink-0 items-center justify-around border-t border-[#262626] bg-[#101010] pt-2"
-      style={{ paddingBottom: "calc(8px + var(--safe-bottom))" }}
+    <div
+      className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex justify-center px-5"
+      style={{ paddingBottom: "calc(12px + var(--safe-bottom))" }}
     >
-      {items.map(({ id, label, Icon }) => {
-        const isActive = active === id;
-        return (
-          <button
-            key={id}
-            onClick={() => onSelect(id)}
-            className={`flex flex-1 flex-col items-center gap-0.5 text-[10px] ${
-              isActive ? "text-[#F3F5F7] font-semibold" : "text-[#8A8F98]"
-            }`}
-          >
-            <Icon className="h-5 w-5" strokeWidth={isActive ? 2.4 : 1.8} />
-            <span>{label}</span>
-          </button>
-        );
-      })}
-    </nav>
+      <nav
+        aria-label="Hub navigation"
+        className="floating-pill-nav pointer-events-auto flex w-full max-w-[300px] items-center justify-around rounded-full px-2 py-1.5"
+      >
+        {items.map(({ id, label, Icon }) => {
+          const isActive = active === id;
+          return (
+            <button
+              key={id}
+              onClick={() => onSelect(id)}
+              aria-label={label}
+              className={`relative flex h-11 w-16 items-center justify-center rounded-full transition-all duration-150 active:scale-95 ${
+                isActive ? "bg-white/[0.14] text-white" : "text-[#9CA3AF] hover:text-white"
+              }`}
+            >
+              <Icon
+                className="h-[22px] w-[22px]"
+                strokeWidth={isActive ? 2.4 : 1.9}
+                fill={isActive && id === "home" ? "currentColor" : "none"}
+              />
+            </button>
+          );
+        })}
+      </nav>
+    </div>
   );
 }
 
@@ -52,36 +61,45 @@ export function StoryBottomNav({
 }) {
   const items: Array<{ id: StoryTab; label: string; Icon: typeof Home; dot?: number }> = [
     { id: "feed", label: "Home", Icon: Home },
-    { id: "arc", label: "Arc", Icon: Target },
+    { id: "arc", label: "Story", Icon: Compass },
     { id: "messages", label: "Messages", Icon: MessageCircle, dot: unreadDms },
-    { id: "notifications", label: "Notifications", Icon: Bell, dot: unreadAlerts },
+    { id: "notifications", label: "Activity", Icon: Bell, dot: unreadAlerts },
     { id: "profile", label: "Profile", Icon: User },
   ];
   return (
-    <nav
-      className="flex shrink-0 items-center justify-around border-t border-[#262626] bg-[#101010] pt-2"
-      style={{ paddingBottom: "calc(8px + var(--safe-bottom))" }}
+    <div
+      className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex justify-center px-4"
+      style={{ paddingBottom: "calc(12px + var(--safe-bottom))" }}
     >
-      {items.map(({ id, label, Icon, dot }) => {
-        const isActive = active === id;
-        return (
-          <button
-            key={id}
-            onClick={() => onSelect(id)}
-            className={`relative flex flex-1 flex-col items-center gap-0.5 text-[10px] ${
-              isActive ? "text-[#F3F5F7] font-semibold" : "text-[#8A8F98]"
-            }`}
-          >
-            <div className="relative">
-              <Icon className="h-5 w-5" strokeWidth={isActive ? 2.4 : 1.8} />
-              {(dot ?? 0) > 0 && (
-                <span className="absolute -right-1.5 -top-0.5 h-2 w-2 rounded-full bg-[#EF4444]" />
-              )}
-            </div>
-            <span>{label}</span>
-          </button>
-        );
-      })}
-    </nav>
+      <nav
+        aria-label="Story navigation"
+        className="floating-pill-nav pointer-events-auto flex w-full max-w-[390px] items-center justify-around rounded-full px-2 py-1.5"
+      >
+        {items.map(({ id, label, Icon, dot }) => {
+          const isActive = active === id;
+          return (
+            <button
+              key={id}
+              onClick={() => onSelect(id)}
+              aria-label={label}
+              className={`relative flex h-11 w-14 items-center justify-center rounded-full transition-all duration-150 active:scale-95 ${
+                isActive ? "bg-white/[0.14] text-white" : "text-[#9CA3AF] hover:text-white"
+              }`}
+            >
+              <div className="relative">
+                <Icon
+                  className="h-[22px] w-[22px]"
+                  strokeWidth={isActive ? 2.4 : 1.9}
+                  fill={isActive && id === "feed" ? "currentColor" : "none"}
+                />
+                {(dot ?? 0) > 0 && (
+                  <span className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-[#FF3B30] ring-2 ring-[#16161A]" />
+                )}
+              </div>
+            </button>
+          );
+        })}
+      </nav>
+    </div>
   );
 }

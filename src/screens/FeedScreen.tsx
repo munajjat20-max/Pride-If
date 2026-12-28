@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Bookmark,
+  CalendarClock,
   Dices,
   Heart,
   LogOut,
@@ -9,6 +10,7 @@ import {
   Plus,
   Repeat2,
   Send,
+  Sparkles,
   Sun,
   Undo2,
   X,
@@ -17,7 +19,7 @@ import { api, formatCount, formatEngineLabel, renderTextWithMentions } from "../
 import { Avatar, VerifiedBadge } from "../components/Avatar";
 import { CheckpointSheet } from "../components/CheckpointSheet";
 import { TimeControlSheet } from "../components/TimeControlSheet";
-import type { ClockState, PostView, StorySummary } from "../types";
+import type { ActiveScenarioView, ClockState, PostView, ProposeEventResult, StorySummary } from "../types";
 
 export function FeedScreen({
   story,
@@ -36,6 +38,7 @@ export function FeedScreen({
 }) {
   const [posts, setPosts] = useState<PostView[]>([]);
   const [clock, setClock] = useState<ClockState>(story.clock);
+  const [scenario, setScenario] = useState<ActiveScenarioView | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [showTime, setShowTime] = useState(false);
   const [showCheckpoints, setShowCheckpoints] = useState(false);
@@ -43,21 +46,26 @@ export function FeedScreen({
   const [showEvent, setShowEvent] = useState(false);
   const [activePost, setActivePost] = useState<PostView | null>(null);
   const [draft, setDraft] = useState("");
+  const [eventTitle, setEventTitle] = useState("");
   const [eventDraft, setEventDraft] = useState("");
+  const [eventWhen, setEventWhen] = useState<"now" | "later_today" | "tomorrow">("now");
+  const [lastVerdict, setLastVerdict] = useState<ProposeEventResult | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const load = async () => {
-    const [feed, c, arc] = await Promise.all([
+    const [feed, c, arc, scen] = await Promise.all([
       api.getFeed(40),
       api.getClock(),
       api.getArcState(),
+      api.getActiveScenario().catch(() => null),
     ]);
     setPosts(feed);
     setClock(c);
     setHint(arc.hint_text);
+    if (scen) setScenario(scen);
   };
 
   useEffect(() => {
@@ -102,13 +110,34 @@ export function FeedScreen({
   const handleEvent = async () => {
     setBusy(true);
     try {
-      const res = await api.triggerEvent(eventDraft.trim() || undefined);
-      setEventDraft("");
-      setShowEvent(false);
-      await load();
-      await onStoryUpdated();
-      const beatNote = res.beat_advanced_to ? ` · Beat ${res.beat_advanced_to}!` : "";
-      showToast(`Event · +90m (${formatEngineLabel(res.engine_source)})${beatNote}`);
+      if (eventTitle.trim()) {
+        const res = await api.proposeUserEvent(
+          eventTitle.trim(),
+          eventDraft.trim() || eventTitle.trim(),
+          eventWhen
+        );
+        setLastVerdict(res);
+        setEventTitle("");
+        setEventDraft("");
+        setShowEvent(false);
+        await load();
+        await onStoryUpdated();
+        const tag =
+          res.verdict === "pivoted"
+            ? `Pivoted (${res.pivoted_count} upcoming updated)`
+            : res.verdict === "adapted"
+            ? "Adapted to story"
+            : "Accepted";
+        showToast(`${tag}: ${res.final_title}`);
+      } else {
+        const res = await api.triggerEvent(eventDraft.trim() || undefined);
+        setEventDraft("");
+        setShowEvent(false);
+        await load();
+        await onStoryUpdated();
+        const beatNote = res.beat_advanced_to ? ` · Beat ${res.beat_advanced_to}!` : "";
+        showToast(`Event · +90m (${formatEngineLabel(res.engine_source)})${beatNote}`);
+      }
     } finally {
       setBusy(false);
     }
@@ -194,7 +223,58 @@ export function FeedScreen({
         </div>
       )}
 
-      <div className="scroll-area flex-1 pb-24">
+      <div className="scroll-area flex-1 pb-32">
+        {/* Dynamic Active Scenario & 10-Day Timeline Banner */}
+        {scenario && (
+          <section className="mx-4 mt-3 space-y-2 rounded-3xl border border-[#24262D] bg-gradient-to-br from-[#171B24] to-[#13151B] p-3.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-[#60A5FA]">
+                  <Sparkles className="h-3 w-3" />
+                  Active Scenario · Day {scenario.clock.game_day}
+                </div>
+                <div className="mt-0.5 truncate text-sm font-bold text-[#F3F5F7]">
+                  {scenario.active_event?.title || scenario.active_beat_title}
+                </div>
+                <p className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-[#9CA3AF]">
+                  {scenario.active_event?.description || scenario.active_beat_objective}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEvent(true)}
+                className="flex shrink-0 items-center gap-1 rounded-full bg-[#2F80ED]/15 px-2.5 py-1.5 text-[11px] font-semibold text-[#60A5FA] active:scale-95"
+              >
+                <Plus className="h-3.5 w-3.5" /> Event
+              </button>
+            </div>
+
+            {scenario.upcoming_events.length > 0 && (
+              <div className="flex items-center gap-2 rounded-2xl border border-[#22252E] bg-[#101217] px-3 py-2 text-[11px]">
+                <CalendarClock className="h-3.5 w-3.5 shrink-0 text-[#FACC15]" />
+                <span className="truncate text-[#D1D5DB]">
+                  <span className="font-semibold text-[#F3F5F7]">Next:</span>{" "}
+                  {scenario.upcoming_events[0].title}
+                </span>
+                <span className="ml-auto shrink-0 tabular-nums text-[10px] text-[#8A8F98]">
+                  {scenario.upcoming_events[0].trigger_label}
+                </span>
+              </div>
+            )}
+
+            {lastVerdict && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-[#2F80ED]/30 bg-[#2F80ED]/10 px-3 py-1.5 text-[11px] text-[#BFDBFE]">
+                <span className="truncate">
+                  <strong className="uppercase">{lastVerdict.verdict}:</strong> {lastVerdict.director_note}
+                </span>
+                <button onClick={() => setLastVerdict(null)} className="shrink-0 text-[#93C5FD]">
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+          </section>
+        )}
+
         {hint && (
           <div className="mx-4 my-3 flex items-center justify-between rounded-xl border border-[#262626] bg-[#181B22] px-3.5 py-2 text-xs text-[#9CA3AF]">
             <span>{hint}</span>
@@ -391,31 +471,66 @@ export function FeedScreen({
       {showEvent && (
         <div className="fixed inset-0 z-50 flex items-end bg-black/75" onClick={() => setShowEvent(false)}>
           <div
-            className="w-full rounded-t-3xl border-t border-[#262626] bg-[#181B22] p-5"
+            className="w-full rounded-t-3xl border-t border-[#262626] bg-[#181B22] p-5 space-y-3"
             style={{ paddingBottom: "calc(20px + var(--safe-bottom))" }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="mb-2 flex items-center justify-between">
-              <h3 className="text-base font-bold text-[#F3F5F7]">Trigger Event (+90 min)</h3>
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#F3F5F7]">Add Story Event</h3>
               <button onClick={() => setShowEvent(false)} className="text-[#8A8F98]">
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <p className="mb-3 text-xs text-[#8A8F98]">
-              Leave blank for a random drama beat, or write a specific scene prompt.
+            <p className="text-xs text-[#8A8F98]">
+              Propose an event — the AI Director checks if it fits or pivots your 10-day story script to follow your flow. Leave blank for a random beat.
             </p>
             <input
-              value={eventDraft}
-              onChange={(e) => setEventDraft(e.target.value)}
-              placeholder="e.g. Everyone catches Jared sneaking out of practice"
+              value={eventTitle}
+              onChange={(e) => setEventTitle(e.target.value)}
+              placeholder="Event title (e.g. Midnight Rooftop Party)"
               className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3.5 py-2.5 text-sm text-[#F3F5F7] outline-none focus:border-[#2F80ED]"
             />
+            <textarea
+              value={eventDraft}
+              onChange={(e) => setEventDraft(e.target.value)}
+              rows={2}
+              placeholder="What happens? (optional details)"
+              className="w-full resize-none rounded-xl border border-[#262626] bg-[#101010] px-3.5 py-2.5 text-sm text-[#F3F5F7] outline-none focus:border-[#2F80ED]"
+            />
+            {eventTitle.trim() && (
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: "now", label: "Right now" },
+                    { id: "later_today", label: "Later today" },
+                    { id: "tomorrow", label: "Tomorrow" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setEventWhen(opt.id)}
+                    className={`rounded-full py-2 text-[11px] font-semibold ${
+                      eventWhen === opt.id
+                        ? "bg-[#2F80ED] text-white"
+                        : "border border-[#262626] bg-[#101010] text-[#9CA3AF]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
             <button
               disabled={busy}
               onClick={handleEvent}
-              className="blue-pill mt-3 w-full py-3 text-sm"
+              className="blue-pill w-full py-3 text-sm"
             >
-              Run event
+              {busy
+                ? "AI Director evaluating..."
+                : eventTitle.trim()
+                ? "Add & Reconcile with Story"
+                : "Run Random Drama Beat (+90 min)"}
             </button>
           </div>
         </div>

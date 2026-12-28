@@ -213,6 +213,18 @@ pub fn run_advance_time_inner(
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![current_beat_id, clock.game_day, clock.display_label, clock.elapsed_minutes, format!("{}: {}", title, desc)],
             )?;
+            // EVENT_FEED_POST: let an NPC react to the fired scenario on the in-game Home feed
+            if let Ok(npc_id) = conn.query_row::<String, _, _>(
+                "SELECT id FROM characters WHERE is_player = 0 ORDER BY RANDOM() LIMIT 1",
+                [],
+                |r| r.get(0),
+            ) {
+                let _ = conn.execute(
+                    "INSERT INTO posts (author_id, content, mood, topic_tag, game_day, game_time_label, created_at_min, likes_count, replies_count, reposts_count, is_player_liked, is_player_reposted, is_player_bookmarked)
+                     VALUES (?1, ?2, 'excited', 'Happening', ?3, ?4, ?5, 11, 0, 1, 0, 0, 0)",
+                    params![npc_id, format!("{}: {}", title, desc), clock.game_day, clock.display_label, clock.elapsed_minutes],
+                );
+            }
             fired_events.push(title);
         }
 

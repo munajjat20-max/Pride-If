@@ -65,3 +65,22 @@ body,
 .screen-enter {
   animation: screenEnter 0.14s ease-out;
 }
+.floating-pill-nav {
+  background: rgba(24, 24, 28, 0.78);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+@keyframes msgPop {
+  from { opacity: 0; transform: translateY(6px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.msg-pop { animation: msgPop 0.18s cubic-bezier(0.22, 1, 0.36, 1); }
+
+@keyframes typingPulse {
+  0%, 60%, 100% { opacity: 0.35; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-3px); }
+}
+.typing-dot { animation: typingPulse 1.15s infinite ease-in-out; }

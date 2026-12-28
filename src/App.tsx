@@ -7,6 +7,7 @@ import { FeedScreen } from "./screens/FeedScreen";
 import { HomeScreen } from "./screens/HomeScreen";
 import { MessagesScreen } from "./screens/MessagesScreen";
 import { NotificationsScreen } from "./screens/NotificationsScreen";
+import { PlayerPersonaScreen } from "./screens/PlayerPersonaScreen";
 import { ProfileScreen } from "./screens/ProfileScreen";
 import { SettingsModelsScreen } from "./screens/SettingsModelsScreen";
 import { StoryBuilderScreen } from "./screens/StoryBuilderScreen";
@@ -277,16 +278,7 @@ export default function App() {
     <div className="flex h-full flex-col bg-[#101010]">
       <div className="screen-enter min-h-0 flex-1" key={`hub-${hubTab}`}>
         {hubTab === "profile" ? (
-          <SettingsModelsScreen
-            activeStory={activeStory}
-            onBack={goBack}
-            onStatusChanged={setModelStatus}
-            onStoryDeleted={async () => {
-              setActiveStory(null);
-              await refreshHub();
-              resetTo(ROOT_SCREEN);
-            }}
-          />
+          <PlayerPersonaScreen onOpenSettings={openSettings} />
         ) : (
           <HomeScreen
             stories={stories}

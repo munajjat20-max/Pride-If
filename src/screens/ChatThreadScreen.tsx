@@ -26,6 +26,8 @@ export function ChatThreadScreen({
   const [clock, setClock] = useState<ClockState | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [pendingText, setPendingText] = useState<string | null>(null);
+  const [lastEngine, setLastEngine] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [showMemory, setShowMemory] = useState(false);
   const [showTime, setShowTime] = useState(false);
@@ -48,25 +50,33 @@ export function ChatThreadScreen({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, sending]);
+  }, [messages.length, sending, pendingText]);
 
   const handleSend = async () => {
     const text = draft.trim();
     if (!text || sending) return;
     setDraft("");
+    setPendingText(text);
     setSending(true);
     setStatusNote(null);
     try {
       const res = await api.sendDm(threadId, text);
       setClock(res.clock);
+      setLastEngine(res.engine_source);
       const notes: string[] = [];
       if (res.npc_status_note) notes.push(res.npc_status_note);
       if (res.engine_source === "http_fallback") notes.push("HTTP unreachable — replied via Offline Sim");
-      else if (res.engine_source === "local_http") notes.push(`via ${formatEngineLabel(res.engine_source)}`);
+      else if (res.engine_source === "local_http" || res.engine_source === "embedded_gguf") {
+        notes.push(`via ${formatEngineLabel(res.engine_source)}`);
+      }
       if (res.beat_advanced_to) notes.push(`Beat ${res.beat_advanced_to} unlocked!`);
       setStatusNote(notes.length > 0 ? notes.join(" · ") : null);
       await load();
+      setPendingText(null);
       await onStoryUpdated();
+    } catch (e) {
+      setStatusNote(String(e));
+      setPendingText(null);
     } finally {
       setSending(false);
     }
@@ -106,6 +116,11 @@ export function ChatThreadScreen({
               <div className="flex items-center gap-1">
                 <span className="truncate text-sm font-bold text-[#F3F5F7]">{npcName}</span>
                 <VerifiedBadge />
+                {lastEngine && (
+                  <span className="ml-1 rounded-full bg-[#1C2029] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#9CA3AF]">
+                    {formatEngineLabel(lastEngine)}
+                  </span>
+                )}
               </div>
               <div className="truncate text-[11px] tabular-nums text-[#8A8F98]">
                 {npc?.availability === "asleep"
@@ -154,8 +169,8 @@ export function ChatThreadScreen({
                 <div
                   className={`max-w-[82%] rounded-[18px] px-3.5 py-2.5 text-[14px] leading-snug ${
                     m.is_player
-                      ? "bg-[#2F80ED] text-white"
-                      : "bg-[#1E222A] text-[#F3F5F7]"
+                      ? "rounded-br-[6px] bg-[#0A84FF] text-white shadow-sm"
+                      : "rounded-bl-[6px] bg-[#26262A] text-[#F3F5F7]"
                   }`}
                 >
                   {m.content}
@@ -181,12 +196,22 @@ export function ChatThreadScreen({
           );
         })}
 
+        {pendingText && (
+          <div className="msg-pop flex flex-col items-end">
+            <div className="max-w-[82%] rounded-[20px] rounded-br-[6px] bg-[#0A84FF] px-3.5 py-2.5 text-[14px] leading-snug text-white shadow-sm">
+              {pendingText}
+            </div>
+            <span className="mt-1 px-1 text-[10px] text-[#8A8F98]">Delivered</span>
+          </div>
+        )}
+
         {sending && (
-          <div className="flex items-start">
-            <div className="flex gap-1 rounded-[18px] bg-[#1E222A] px-4 py-3">
-              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#8A8F98]" />
-              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#8A8F98] [animation-delay:120ms]" />
-              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#8A8F98] [animation-delay:240ms]" />
+          <div className="msg-pop flex items-end gap-2">
+            <Avatar name={npcName} size={26} />
+            <div className="flex items-center gap-1.5 rounded-[20px] rounded-bl-[6px] bg-[#26262A] px-4 py-3">
+              <span className="typing-dot h-2 w-2 rounded-full bg-[#9CA3AF]" />
+              <span className="typing-dot h-2 w-2 rounded-full bg-[#9CA3AF] [animation-delay:160ms]" />
+              <span className="typing-dot h-2 w-2 rounded-full bg-[#9CA3AF] [animation-delay:320ms]" />
             </div>
           </div>
         )}
