@@ -1024,7 +1024,20 @@ pub fn send_dm(
         params![gen.mood, clock.elapsed_minutes, npc_id],
     )?;
 
-    let saved_mem_id = if gen.importance >= 3 {
+    let trimmed_mem = gen.new_memory.trim();
+    let lower_player = clean_text
+        .trim()
+        .to_ascii_lowercase()
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .to_string();
+    let is_filler = lower_player.len() <= 3
+        || matches!(
+            lower_player.as_str(),
+            "hey" | "hi" | "hello" | "yo" | "sup" | "ok" | "okay" | "yes" | "yeah" | "yep"
+                | "no" | "nope" | "nah" | "really" | "seriously" | "lol" | "lmao" | "cool"
+                | "nice" | "sure" | "true" | "same" | "huh" | "wait" | "what" | "wyd" | "idk"
+        );
+    let saved_mem_id = if gen.importance >= 4 && !trimmed_mem.is_empty() && !is_filler {
         let mid = insert_memory(
             conn,
             NewMemory {

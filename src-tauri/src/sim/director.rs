@@ -96,9 +96,7 @@ pub fn offline_generate_dm_reply(
         };
         (r.to_string(), -9, -7, 14, -0.3, 0.0, "angry", 7)
     } else if warm {
-        let r = if let Some(mem) = memory_recall {
-            format!("fair enough... i still remember when {}. appreciate you saying that though.", short_snippet(mem))
-        } else if sarcastic_npc {
+        let r = if sarcastic_npc {
             "rare moment of honesty from you. i'll frame it and hang it up.".to_string()
         } else {
             "honestly didn't expect that from you. glad we're cool right now.".to_string()
@@ -111,26 +109,49 @@ pub fn offline_generate_dm_reply(
             "don't read into it too much... unless you want to."
         };
         (r.to_string(), 4, 2, 5, 1.1, 0.9, "flirty", 5)
-    } else if let Some(mem) = memory_recall {
+    } else if memory_recall.is_some() {
         (
-            format!("wait, speaking of that — still thinking about {}. you sticking to that?", short_snippet(mem)),
-            2, 1, 2, 0.4, 0.2, "neutral", 4
+            "wait yeah, i was still thinking about that earlier. you actually mean it?".to_string(),
+            2, 1, 2, 0.4, 0.2, "neutral", 3
         )
     } else {
         (
             format!("heard you. {} weather matches the mood today — just don't slip up later.", clock.weather.to_lowercase()),
-            2, 1, 0, 0.3, 0.4, "neutral", 3
+            2, 1, 0, 0.3, 0.4, "neutral", 2
         )
     };
 
-    let snippet = player_msg.chars().take(72).collect::<String>();
-    let mem_note = format!("{} replied to player's text about \"{}\".", npc_name, snippet);
+    let _ = npc_name;
+    let mem_note = if is_filler_dm(player_msg) {
+        String::new()
+    } else if aggressive {
+        "They pushed back harshly over text.".to_string()
+    } else if warm {
+        "They said something surprisingly kind over text.".to_string()
+    } else if teasing {
+        "They teased over text and kept the banter light.".to_string()
+    } else {
+        let snippet = player_msg.trim().chars().take(64).collect::<String>();
+        format!("They brought up: \"{}\".", snippet)
+    };
     (reply, aff_d, trust_d, tension_d, aura_d, humor_d, mood.to_string(), imp, mem_note)
 }
 
-fn short_snippet(s: &str) -> String {
-    let clean = s.trim_end_matches('.');
-    clean.chars().take(58).collect()
+fn is_filler_dm(s: &str) -> bool {
+    let clean = s
+        .trim()
+        .to_ascii_lowercase()
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .to_string();
+    if clean.len() <= 3 {
+        return true;
+    }
+    matches!(
+        clean.as_str(),
+        "hey" | "hi" | "hello" | "yo" | "sup" | "ok" | "okay" | "yes" | "yeah" | "yep"
+            | "no" | "nope" | "nah" | "really" | "seriously" | "lol" | "lmao" | "cool"
+            | "nice" | "sure" | "true" | "same" | "huh" | "wait" | "what" | "wyd" | "idk"
+    )
 }
 
 pub fn offline_generate_reply_to_post(

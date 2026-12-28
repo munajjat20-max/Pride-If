@@ -19,6 +19,7 @@ import { api, formatEngineLabel } from "../api";
 import type { BenchmarkResult, DiscoveredModelFile, EngineSettings, ModelStatus, StorySummary } from "../types";
 
 const ENDPOINT_PRESETS = [
+  { label: "PocketPal :8080", url: "http://127.0.0.1:8080/v1/chat/completions" },
   { label: "Termux :8080", url: "http://127.0.0.1:8080/v1/chat/completions" },
   { label: "LM Studio :1234", url: "http://127.0.0.1:1234/v1/chat/completions" },
   { label: "Ollama :11434", url: "http://127.0.0.1:11434/v1/chat/completions" },

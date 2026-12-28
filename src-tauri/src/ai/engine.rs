@@ -156,26 +156,47 @@ fn dispatch_story_llm(
 pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> DmGenOutput {
     let mult = difficulty_multiplier(input.difficulty);
 
-    // Embedded GGUF path: pure, natural texting using the loaded GGUF's own chat template
-    // (works with ANY model: Qwen3, Spark 4B, Llama 3, Gemma, Mistral, etc.) — no meta-commentary!
+    // Embedded GGUF path: Part 5.3 two-pass architecture
+    // Pass 1: unchanging identity + few-shot style examples first (KV-cache friendly),
+    //         dynamic state/mood/max-3 facts/time last, zero banned-word lists in prompt.
+    // Pass 2: lightweight low-temp categorical state patch (labels, not numbers).
     if settings.mode == "embedded_gguf" {
         let asleep_note = if input.was_asleep_breakthrough {
             " You were just woken up late at night."
         } else {
             ""
         };
-        let chat_system = format!(
-            "You are {} (@{}), {}. Story: {}. Bio: {}. Vibe: {}. You are texting @{} ({}). Time: {}.{}\nMemories:\n{}\nReply ONLY as {} in 1-2 short, natural text messages directly answering what @{} just said. Never explain your reply, never quote the user's message back with dashes, no narration, no asterisks, no JSON.",
-            input.npc_name, input.npc_handle, input.npc_gender, input.story_title,
-            input.npc_desc, input.npc_behavior, input.player_handle, input.relation_label,
-            input.clock.display_label, asleep_note, input.memories_block,
-            input.npc_name, input.player_handle
-        );
+        let npc_first = input
+            .npc_name
+            .split_whitespace()
+            .next()
+            .unwrap_or(input.npc_name)
+            .to_lowercase();
+
+        // Compact max-3 natural facts (drop raw engine-log lines)
+        let clean_facts: Vec<&str> = input
+            .memories_block
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.contains("(none)")
+                    && !l.to_ascii_lowercase().contains("replied to player's text")
+                    && !l.to_ascii_lowercase().contains("exchanged private messages")
+            })
+            .take(3)
+            .collect();
+        let remember_line = if clean_facts.is_empty() {
+            String::new()
+        } else {
+            format!("\nYou remember: {}", clean_facts.join(" | "))
+        };
+
+        // Static prefix first (reused across turns in KV cache), dynamic tail last
+        let mut roles: Vec<String> = Vec::new();
+        let mut contents: Vec<String> = Vec::new();
 
         let npc_prefix = format!("{}: ", input.npc_name);
-        let mut roles: Vec<String> = vec!["system".to_string()];
-        let mut contents: Vec<String> = vec![chat_system];
-
         let mut turns: Vec<(bool, String)> = Vec::new();
         for line in input.recent_history.lines() {
             let trimmed = line.trim();
@@ -193,6 +214,43 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
                 turns.pop();
             }
         }
+
+        // Show subtle story hook only every 5th turn so characters don't force it every reply
+        let show_hook = turns.len() % 5 == 0 && input.first_memory_hint.is_some();
+        let hook_line = if show_hook {
+            if let Some(h) = input.first_memory_hint {
+                let hl = h.to_ascii_lowercase();
+                if !hl.contains("player's text") && !hl.contains("replied to") {
+                    format!("\nOptional hook if it fits naturally: {}", truncate_chars(h, 90))
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        let chat_system = format!(
+            "You are {} (@{}), {}. {}\nPersonality: {}\nHow you sound (style only, do not reuse these lines):\nthem: hey\n{}: oh so you're alive\nthem: sorry, was busy\n{}: sure you were\nReply with your next text only, one or two short casual sentences.\nReact to what they just said first.\n\nYou and them: {}{}\nIt is {} {}.{}{}",
+            input.npc_name,
+            input.npc_handle,
+            input.npc_gender,
+            input.npc_desc,
+            input.npc_behavior,
+            npc_first,
+            npc_first,
+            input.relation_label,
+            remember_line,
+            input.clock.weekday,
+            input.clock.short_time,
+            asleep_note,
+            hook_line
+        );
+
+        roles.push("system".to_string());
+        contents.push(chat_system);
         for (is_ass, txt) in turns {
             roles.push(if is_ass { "assistant".into() } else { "user".into() });
             contents.push(txt);
@@ -205,7 +263,7 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
             settings,
             &roles,
             &contents,
-            160,
+            120,
             false,
             false,
         );
@@ -214,39 +272,90 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
             let mut cleaned = strip_think_blocks(&raw)
                 .trim_matches(|c: char| c == '`' || c == '"' || c.is_whitespace())
                 .to_string();
-            // If model still returned JSON with a "reply" field, unwrap it gracefully
+            // Strip stray speaker prefix like "Maya:" or "Maya Lin:"
+            for prefix in [format!("{}:", input.npc_name), format!("{}:", npc_first)] {
+                if let Some(rest) = cleaned.strip_prefix(&prefix) {
+                    cleaned = rest.trim().to_string();
+                }
+            }
             if let Some(obj) = extract_json_object(&cleaned) {
                 if let Some(r) = obj.get("reply").and_then(|v| v.as_str()) {
                     cleaned = r.trim().to_string();
                 }
             }
-            if !cleaned.is_empty() {
-                // Rust deterministically computes relationship & stat deltas (authoritative game state)
-                let lower = input.player_message.to_ascii_lowercase();
-                let (aff, trust, tension, mood) = if lower.contains("sorry") || lower.contains("thanks") || lower.contains("appreciate") {
-                    (3, 2, -2, "happy")
-                } else if lower.contains("hate") || lower.contains("shut up") || lower.contains("annoying") || lower.contains("leave") {
-                    (-4, -3, 5, "annoyed")
-                } else if lower.contains("?") {
-                    (1, 1, 0, "neutral")
-                } else {
-                    (2, 1, 0, "neutral")
-                };
+            // Part 5.2 / 3.7: filter meta-leaks in Rust instead of listing banned words in prompt
+            let leak_lc = cleaned.to_ascii_lowercase();
+            let has_meta_leak = leak_lc.contains("player's text")
+                || leak_lc.contains("relationships.md")
+                || leak_lc.contains("mainstory.md")
+                || leak_lc.contains("should_save_memory")
+                || leak_lc.contains("memory saved")
+                || leak_lc.contains("as an ai");
+
+            if !cleaned.is_empty() && !has_meta_leak {
+                // Pass 2: lightweight categorical label evaluation (much more reliable on 1B–4B)
+                let (mut aff, mut trust, mut tension, mut mood, mut imp, mut new_mem) =
+                    (1i64, 1i64, 0i64, "neutral".to_string(), 2i64, String::new());
+
+                let pm_lc = input.player_message.trim().to_ascii_lowercase();
+                let is_short_filler = pm_lc.len() <= 4
+                    || matches!(pm_lc.as_str(), "hey" | "hi" | "ok" | "okay" | "yes" | "yeah" | "no" | "really" | "really?" | "seriously" | "seriously?" | "lol" | "cool");
+
+                if !is_short_filler {
+                    let p2_sys = "Read the last text exchange. Reply ONLY as JSON with keys: feeling_change (much_worse|worse|same|better|much_better), mood (neutral|happy|flirty|annoyed|angry|nervous|sad|smug|sleepy), new_fact (one short sentence starting with 'They ', or null if nothing worth remembering).".to_string();
+                    let p2_usr = format!(
+                        "They sent: \"{}\"\nReply: \"{}\"",
+                        truncate_chars(input.player_message, 140),
+                        truncate_chars(&cleaned, 140)
+                    );
+                    let mut p2_settings = settings.clone();
+                    p2_settings.temperature = 0.15;
+                    if let Ok(p2_raw) = local_gguf::generate_chat_with_embedded_gguf(
+                        &p2_settings,
+                        &["system".into(), "user".into()],
+                        &[p2_sys, p2_usr],
+                        96,
+                        true,
+                        false,
+                    ) {
+                        if let Some(obj) = extract_json_object(&p2_raw) {
+                            match obj.get("feeling_change").and_then(|v| v.as_str()).unwrap_or("same") {
+                                "much_worse" => { aff = -8; trust = -5; tension = 10; imp = 7; }
+                                "worse" => { aff = -3; trust = -2; tension = 4; imp = 5; }
+                                "better" => { aff = 3; trust = 2; tension = -2; imp = 5; }
+                                "much_better" => { aff = 8; trust = 5; tension = -5; imp = 7; }
+                                _ => { aff = 0; trust = 0; tension = 0; imp = 2; }
+                            }
+                            if let Some(m) = obj.get("mood").and_then(|v| v.as_str()) {
+                                mood = normalize_mood(m);
+                            }
+                            if let Some(f) = obj.get("new_fact").and_then(|v| v.as_str()) {
+                                let ft = f.trim();
+                                let fl = ft.to_ascii_lowercase();
+                                if !ft.is_empty()
+                                    && ft.len() > 8
+                                    && !fl.contains("player's text")
+                                    && !fl.contains("npc")
+                                    && fl != "null"
+                                {
+                                    new_mem = truncate_chars(ft, 160);
+                                    imp = imp.max(4);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 return DmGenOutput {
                     reply: truncate_chars(&cleaned, 440),
                     affinity_delta: (aff as f64 * mult).round() as i64,
                     trust_delta: (trust as f64 * mult).round() as i64,
                     tension_delta: tension,
-                    aura_delta: 0.25,
+                    aura_delta: if aff > 0 { 0.4 } else if aff < 0 { -0.2 } else { 0.1 },
                     humor_delta: 0.15,
-                    mood: mood.to_string(),
-                    importance: 4,
-                    new_memory: format!(
-                        "{} texted with @{} about \"{}\".",
-                        input.npc_name,
-                        input.player_handle,
-                        truncate_chars(input.player_message, 60)
-                    ),
+                    mood,
+                    importance: imp,
+                    new_memory: new_mem,
                     meta: GenMeta {
                         source: "embedded_gguf".to_string(),
                         latency_ms: latency,

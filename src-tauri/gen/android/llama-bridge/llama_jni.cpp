@@ -331,6 +331,11 @@ std::string run_generation_locked(
                 output.erase(stop_eot);
                 break;
             }
+            const size_t stop_gemma = output.find("<end_of_turn>");
+            if (stop_gemma != std::string::npos) {
+                output.erase(stop_gemma);
+                break;
+            }
             if (json_stop.feed(buf, n)) {
                 break;
             }

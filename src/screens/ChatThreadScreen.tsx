@@ -28,11 +28,10 @@ export function ChatThreadScreen({
   const [sending, setSending] = useState(false);
   const [pendingText, setPendingText] = useState<string | null>(null);
   const [lastEngine, setLastEngine] = useState<string | null>(null);
-  const [viewportH, setViewportH] = useState<number | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [showMemory, setShowMemory] = useState(false);
   const [showTime, setShowTime] = useState(false);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const load = async () => {
     const [msgs, prof, c] = await Promise.all([
@@ -49,26 +48,31 @@ export function ChatThreadScreen({
     load().catch(() => {});
   }, [threadId, npcId]);
 
+  const scrollToBottom = (smooth = false) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  };
+
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
-    const sync = () => {
-      setViewportH(Math.round(vv.height));
-      // Keep top pinned at 0 so the chat header never pans off-screen when Android keyboard opens
-      window.scrollTo(0, 0);
-      requestAnimationFrame(() => endRef.current?.scrollIntoView({ behavior: "auto" }));
+    const onResize = () => {
+      // Only scroll inside the middle message container; never pan the outer viewport
+      requestAnimationFrame(() => scrollToBottom(false));
     };
-    sync();
-    vv.addEventListener("resize", sync);
-    vv.addEventListener("scroll", sync);
+    vv.addEventListener("resize", onResize);
     return () => {
-      vv.removeEventListener("resize", sync);
-      vv.removeEventListener("scroll", sync);
+      vv.removeEventListener("resize", onResize);
     };
   }, []);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
+    scrollToBottom(true);
   }, [messages.length, sending, pendingText]);
 
   const handleSend = async () => {
@@ -117,10 +121,7 @@ export function ChatThreadScreen({
   let lastDateHeader = "";
 
   return (
-    <div
-      className="fixed inset-x-0 top-0 flex flex-col overflow-hidden bg-[#101010]"
-      style={{ height: viewportH ? `${viewportH}px` : "100dvh" }}
-    >
+    <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#101010]">
       <header
         className="flex shrink-0 items-center justify-between border-b border-[#262626] px-3 pb-2.5"
         style={{ paddingTop: "calc(10px + var(--safe-top))" }}
@@ -173,7 +174,7 @@ export function ChatThreadScreen({
         </div>
       </header>
 
-      <div className="scroll-area flex-1 space-y-2.5 px-4 py-4">
+      <div ref={scrollRef} className="scroll-area min-h-0 flex-1 space-y-2.5 px-4 py-4">
         {messages.map((m) => {
           const showDate = m.date_header !== lastDateHeader;
           lastDateHeader = m.date_header;
@@ -259,7 +260,7 @@ export function ChatThreadScreen({
             )}
           </div>
         )}
-        <div ref={endRef} />
+        <div className="h-1" />
       </div>
 
       <footer

@@ -168,6 +168,35 @@ jobs:
                   )
               manifest.write_text(mtxt, encoding="utf-8")
 
+          # Patch MainActivity.kt for Android 15/16 edge-to-edge IME bottom insets so the keyboard
+          # shrinks the WebView container instead of panning the chat header off-screen.
+          main_act = pathlib.Path("src-tauri/gen/android/app/src/main/java/com/nazif/statuslocal/MainActivity.kt")
+          if main_act.exists():
+              ktxt = main_act.read_text(encoding="utf-8")
+              if "WindowInsetsCompat.Type.ime()" not in ktxt:
+                  extra_imports = []
+                  for imp in [
+                      "import android.os.Bundle",
+                      "import androidx.core.view.ViewCompat",
+                      "import androidx.core.view.WindowInsetsCompat",
+                  ]:
+                      if imp not in ktxt:
+                          extra_imports.append(imp)
+                  if extra_imports:
+                      ktxt = ktxt.replace(
+                          "class MainActivity : TauriActivity()",
+                          "\n".join(extra_imports) + "\n\nclass MainActivity : TauriActivity()",
+                          1,
+                      )
+                  ktxt = re.sub(
+                      r'class MainActivity : TauriActivity\(\)\s*\{',
+                      'class MainActivity : TauriActivity() {\n  override fun onCreate(savedInstanceState: Bundle?) {\n    super.onCreate(savedInstanceState)\n    val rootView = findViewById<android.view.View>(android.R.id.content)\n    ViewCompat.setOnApplyWindowInsetsListener(rootView) { view, insets ->\n      val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom\n      val navBottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom\n      view.setPadding(0, 0, 0, maxOf(imeBottom, navBottom))\n      insets\n    }\n  }\n',
+                      ktxt,
+                      count=1,
+                  )
+                  main_act.write_text(ktxt, encoding="utf-8")
+                  print("Patched MainActivity.kt with edge-to-edge IME resize insets")
+
           print("Patched Gradle + AndroidManifest.xml + network_security_config.xml")
           PY
 
