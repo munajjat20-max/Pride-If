@@ -170,6 +170,8 @@ jobs:
 
           # Patch MainActivity.kt for Android 15/16 edge-to-edge IME bottom insets so the keyboard
           # shrinks the WebView container instead of panning the chat header off-screen.
+          # Tauri 2.13+ already generates `override fun onCreate(savedInstanceState: Bundle?)`,
+          # so never prepend a second `onCreate` overload.
           main_act = pathlib.Path("src-tauri/gen/android/app/src/main/java/com/nazif/statuslocal/MainActivity.kt")
           if main_act.exists():
               ktxt = main_act.read_text(encoding="utf-8")
@@ -188,14 +190,32 @@ jobs:
                           "\n".join(extra_imports) + "\n\nclass MainActivity : TauriActivity()",
                           1,
                       )
-                  ktxt = re.sub(
-                      r'class MainActivity : TauriActivity\(\)\s*\{',
-                      'class MainActivity : TauriActivity() {\n  override fun onCreate(savedInstanceState: Bundle?) {\n    super.onCreate(savedInstanceState)\n    val rootView = findViewById<android.view.View>(android.R.id.content)\n    ViewCompat.setOnApplyWindowInsetsListener(rootView) { view, insets ->\n      val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom\n      val navBottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom\n      view.setPadding(0, 0, 0, maxOf(imeBottom, navBottom))\n      insets\n    }\n  }\n',
-                      ktxt,
-                      count=1,
+                  insets_snippet = (
+                      "\n    val rootView = findViewById<android.view.View>(android.R.id.content)\n"
+                      "    ViewCompat.setOnApplyWindowInsetsListener(rootView) { view, insets ->\n"
+                      "      val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom\n"
+                      "      val navBottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom\n"
+                      "      view.setPadding(0, 0, 0, maxOf(imeBottom, navBottom))\n"
+                      "      insets\n"
+                      "    }\n"
                   )
+                  if re.search(r'super\.onCreate\([^)]*\)', ktxt):
+                      ktxt = re.sub(
+                          r'(super\.onCreate\([^)]*\))',
+                          r'\1' + insets_snippet,
+                          ktxt,
+                          count=1,
+                      )
+                      print("Injected edge-to-edge IME resize insets into existing onCreate()")
+                  else:
+                      ktxt = re.sub(
+                          r'class MainActivity : TauriActivity\(\)\s*\{',
+                          'class MainActivity : TauriActivity() {\n  override fun onCreate(savedInstanceState: Bundle?) {\n    super.onCreate(savedInstanceState)' + insets_snippet + '  }\n',
+                          ktxt,
+                          count=1,
+                      )
+                      print("Added onCreate() with edge-to-edge IME resize insets")
                   main_act.write_text(ktxt, encoding="utf-8")
-                  print("Patched MainActivity.kt with edge-to-edge IME resize insets")
 
           print("Patched Gradle + AndroidManifest.xml + network_security_config.xml")
           PY
