@@ -122,32 +122,75 @@ pub fn undo_last_turn(state: State<'_, AppState>) -> AppResult<String> {
     let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
     let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
     let conn = &active.conn;
-    let last_ev: Option<(i64, String)> = conn
+    let last_ev: Option<(i64, String, i64, String)> = conn
         .query_row(
-            "SELECT id, event_type FROM raw_event_vault ORDER BY id DESC LIMIT 1",
+            "SELECT id, event_type, created_at_min, payload_json FROM raw_event_vault ORDER BY id DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok();
-    let Some((ev_id, ev_type)) = last_ev else {
+    let Some((ev_id, ev_type, ev_min, payload_str)) = last_ev else {
         return Ok("Nothing to undo.".into());
     };
     match ev_type.as_str() {
         "dm" => {
-            let last_msg: Option<i64> = conn
-                .query_row("SELECT id FROM dm_messages ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
-                .ok();
-            if let Some(id) = last_msg {
-                conn.execute("DELETE FROM dm_messages WHERE id = ?1", params![id])?;
+            let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap_or_default();
+            if let Some(tid) = payload.get("thread_id").and_then(|v| v.as_str()) {
+                conn.execute(
+                    "DELETE FROM dm_messages WHERE thread_id = ?1 AND created_at_min >= ?2",
+                    params![tid, ev_min],
+                )?;
+                conn.execute(
+                    "DELETE FROM character_memories WHERE source_type = 'dm' AND created_at_min >= ?1",
+                    params![ev_min],
+                )?;
+                let latest: Option<(String, i64)> = conn
+                    .query_row(
+                        "SELECT content, created_at_min FROM dm_messages WHERE thread_id = ?1 ORDER BY id DESC LIMIT 1",
+                        params![tid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                if let Some((prev, pmin)) = latest {
+                    conn.execute(
+                        "UPDATE dm_threads SET last_preview = ?1, last_message_min = ?2, pending_reply_at_min = NULL WHERE id = ?3",
+                        params![prev, pmin, tid],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE dm_threads SET last_preview = 'Start a conversation', pending_reply_at_min = NULL WHERE id = ?1",
+                        params![tid],
+                    )?;
+                }
             }
+            let _ = conn.execute(
+                "UPDATE story_meta SET player_action_count = MAX(0, player_action_count - 1)",
+                [],
+            );
         }
         "post" => {
-            let last_post: Option<i64> = conn
-                .query_row("SELECT id FROM posts ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
-                .ok();
-            if let Some(id) = last_post {
-                conn.execute("DELETE FROM posts WHERE id = ?1", params![id])?;
+            let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap_or_default();
+            if let Some(pid) = payload.get("post_id").and_then(|v| v.as_i64()) {
+                conn.execute("DELETE FROM posts WHERE id = ?1", params![pid])?;
             }
+            conn.execute(
+                "DELETE FROM character_memories WHERE source_event_id = ?1",
+                params![ev_id],
+            )?;
+            let _ = conn.execute(
+                "UPDATE story_meta SET player_action_count = MAX(0, player_action_count - 1)",
+                [],
+            );
+        }
+        "reply" => {
+            let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap_or_default();
+            if let Some(rid) = payload.get("reply_id").and_then(|v| v.as_i64()) {
+                conn.execute("DELETE FROM post_replies WHERE id = ?1", params![rid])?;
+            }
+            conn.execute(
+                "DELETE FROM character_memories WHERE source_event_id = ?1",
+                params![ev_id],
+            )?;
         }
         _ => {}
     }

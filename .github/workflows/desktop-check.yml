@@ -16,9 +16,10 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Install frontend deps & build
+      - name: Install frontend deps, typecheck & build
         run: |
           npm install
+          npx tsc --noEmit
           npm run build
 
       - name: Install Linux deps for Tauri check
@@ -28,5 +29,5 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Cargo test (core engine, clock, memory, FTS5)
+      - name: Cargo test (core engine, clock, memory, FTS5, JSON strip)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib

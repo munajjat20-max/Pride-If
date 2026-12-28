@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { Clock, Flag, GitBranch, Lightbulb, X } from "lucide-react";
+import { Clock, Copy, Flag, GitBranch, Lightbulb, X } from "lucide-react";
 import { api } from "../api";
 import { CheckpointSheet } from "../components/CheckpointSheet";
-import type { ArcStateView } from "../types";
+import type { ArcStateView, ImageEngineStatus } from "../types";
 
 export function ArcProgressScreen({
   onReloadStory,
@@ -10,13 +10,18 @@ export function ArcProgressScreen({
   onReloadStory: () => Promise<void>;
 }) {
   const [arc, setArc] = useState<ArcStateView | null>(null);
+  const [imgStatus, setImgStatus] = useState<ImageEngineStatus | null>(null);
   const [showHint, setShowHint] = useState(true);
   const [showAllBeats, setShowAllBeats] = useState(false);
+  const [showAltPaths, setShowAltPaths] = useState(false);
   const [showCheckpoints, setShowCheckpoints] = useState(false);
   const [showCinematic, setShowCinematic] = useState(false);
+  const [copied, setCopied] = useState(false);
 
   const load = async () => {
-    setArc(await api.getArcState());
+    const [a, img] = await Promise.all([api.getArcState(), api.getImageEngineStatus()]);
+    setArc(a);
+    setImgStatus(img);
   };
 
   useEffect(() => {
@@ -32,6 +37,17 @@ export function ArcProgressScreen({
   }
 
   const beat = arc.current_beat;
+
+  const copyPrompt = async () => {
+    if (!beat.cinematic_prompt) return;
+    try {
+      await navigator.clipboard.writeText(beat.cinematic_prompt);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard unavailable in restricted WebView
+    }
+  };
 
   return (
     <div className="flex h-full flex-col bg-[#101010]">
@@ -59,7 +75,6 @@ export function ArcProgressScreen({
           </div>
         )}
 
-        {/* Objective */}
         <section>
           <div className="mb-2 flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -83,7 +98,6 @@ export function ArcProgressScreen({
           </div>
         </section>
 
-        {/* Beat diamond timeline */}
         <section>
           <div className="mb-3 flex items-center justify-between">
             <span className="text-[15px] font-bold text-[#F3F5F7]">Current beat</span>
@@ -104,12 +118,16 @@ export function ArcProgressScreen({
             </div>
           </div>
 
-          {/* Hero Beat Card */}
           <div className="overflow-hidden rounded-2xl border border-[#262626] bg-[#181B22]">
-            <div className="relative flex h-44 items-end bg-gradient-to-br from-[#1E3A5F] via-[#172030] to-[#0D1016] p-4">
+            <div className="relative flex h-44 items-end justify-between bg-gradient-to-br from-[#1E3A5F] via-[#172030] to-[#0D1016] p-4">
               <span className="rounded-full bg-black/50 px-2.5 py-1 text-[11px] font-medium text-[#E5E7EB]">
                 {arc.clock.slot_name} · {arc.clock.weather}
               </span>
+              {imgStatus && (
+                <span className="rounded-full bg-black/50 px-2 py-0.5 text-[10px] text-[#9CA3AF]">
+                  {imgStatus.sd_model_exists ? "SD Ready" : "SD Pending"}
+                </span>
+              )}
             </div>
             <div className="p-4">
               <div className="mb-1.5 flex items-center justify-between text-xs">
@@ -118,7 +136,7 @@ export function ArcProgressScreen({
                 </span>
                 {beat.alt_paths.length > 0 && (
                   <button
-                    onClick={() => setShowCheckpoints(true)}
+                    onClick={() => setShowAltPaths(true)}
                     className="flex items-center gap-1 font-medium text-pink-400"
                   >
                     <GitBranch className="h-3.5 w-3.5" />
@@ -138,7 +156,6 @@ export function ArcProgressScreen({
           </div>
         </section>
 
-        {/* Story recap */}
         <section>
           <h3 className="mb-2 text-[15px] font-bold text-[#F3F5F7]">Story recap</h3>
           <div className="divide-y divide-[#262626] rounded-2xl border border-[#262626] bg-[#181B22] px-3.5">
@@ -159,6 +176,45 @@ export function ArcProgressScreen({
           </div>
         </section>
       </div>
+
+      {showAltPaths && (
+        <div className="fixed inset-0 z-50 flex items-end bg-black/75" onClick={() => setShowAltPaths(false)}>
+          <div
+            className="w-full space-y-3 rounded-t-3xl border-t border-[#262626] bg-[#181B22] p-5"
+            style={{ paddingBottom: "calc(20px + var(--safe-bottom))" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#F3F5F7]">Alternate Paths</h3>
+              <button onClick={() => setShowAltPaths(false)} className="text-[#8A8F98]">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            {beat.alt_paths.map((ap) => (
+              <div key={ap.id} className="rounded-2xl border border-[#262626] bg-[#101010] p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-semibold text-[#F3F5F7]">{ap.label}</span>
+                  {ap.is_taken && (
+                    <span className="rounded-full bg-pink-500/20 px-2 py-0.5 text-[10px] text-pink-300">
+                      Taken
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-xs text-[#9CA3AF]">{ap.condition_hint}</p>
+              </div>
+            ))}
+            <button
+              onClick={() => {
+                setShowAltPaths(false);
+                setShowCheckpoints(true);
+              }}
+              className="blue-pill w-full py-2.5 text-sm"
+            >
+              Open Checkpoints &amp; Branching
+            </button>
+          </div>
+        </div>
+      )}
 
       {showAllBeats && (
         <div className="fixed inset-0 z-50 flex items-end bg-black/75" onClick={() => setShowAllBeats(false)}>
@@ -187,7 +243,9 @@ export function ArcProgressScreen({
                     <span className="font-bold text-[#F3F5F7]">
                       Beat {b.id}: {b.title}
                     </span>
-                    <span className="uppercase text-[10px] text-[#8A8F98]">{b.status}</span>
+                    <span className="text-[10px] uppercase text-[#8A8F98]">
+                      {b.status} · {b.progress_pct}%
+                    </span>
                   </div>
                   <p className="mt-1 text-xs text-[#9CA3AF]">{b.objective_text}</p>
                 </div>
@@ -207,15 +265,29 @@ export function ArcProgressScreen({
               <X className="h-5 w-5" />
             </button>
           </div>
-          <div style={{ paddingBottom: "var(--safe-bottom)" }}>
+          <div style={{ paddingBottom: "var(--safe-bottom)" }} onClick={(e) => e.stopPropagation()}>
             <span className="text-xs font-semibold uppercase tracking-widest text-[#60A5FA]">
               Beat {beat.id} · {arc.clock.display_label}
             </span>
             <h2 className="mt-1 text-2xl font-bold text-white">{beat.title}</h2>
             <p className="mt-2 text-sm leading-relaxed text-[#D1D5DB]">{beat.blurb}</p>
-            <p className="mt-4 text-[11px] text-[#8A8F98]">
-              Tip: Add your DreamShaper v8 + LCM-LoRA path in Settings when compiling with local image generation.
-            </p>
+            {beat.cinematic_prompt && (
+              <div className="mt-4 rounded-2xl border border-white/10 bg-black/40 p-3">
+                <div className="mb-1 flex items-center justify-between text-[10px] uppercase text-[#9CA3AF]">
+                  <span>Compiled SD 1.5 Prompt</span>
+                  <button
+                    onClick={copyPrompt}
+                    className="flex items-center gap-1 text-[#60A5FA]"
+                  >
+                    <Copy className="h-3 w-3" /> {copied ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <p className="text-xs text-[#E5E7EB]">{beat.cinematic_prompt}</p>
+              </div>
+            )}
+            {imgStatus && (
+              <p className="mt-3 text-[11px] text-[#9CA3AF]">{imgStatus.note}</p>
+            )}
           </div>
         </div>
       )}

@@ -221,6 +221,7 @@ export interface BeatView {
   objective_text: string;
   progress_pct: number;
   status: string;
+  cinematic_prompt?: string | null;
   alt_paths: BeatPathView[];
 }
 
@@ -305,6 +306,31 @@ export interface ModelStatus {
   dot_color: string;
   detail: string;
   embedded_feature_enabled: boolean;
+  image_feature_enabled: boolean;
+  resident_engine: string;
+  last_source: string;
+  last_latency_ms?: number | null;
+  last_error?: string | null;
+  models_dir: string;
+  gguf_exists: boolean;
+  sd_exists: boolean;
+  sd_lora_exists: boolean;
+}
+
+export interface DiscoveredModelFile {
+  name: string;
+  path: string;
+  kind: string;
+  size_mb: number;
+}
+
+export interface ImageEngineStatus {
+  enabled: boolean;
+  sd_model_path: string;
+  sd_model_exists: boolean;
+  sd_lora_path: string;
+  sd_lora_exists: boolean;
+  note: string;
 }
 
 export interface DmSendResult {
@@ -312,6 +338,21 @@ export interface DmSendResult {
   npc_reply?: DmMessageView | null;
   clock: ClockState;
   npc_status_note?: string | null;
+  engine_source: string;
+  beat_advanced_to?: number | null;
+}
+
+export interface PostActionResult {
+  post: PostView;
+  engine_source: string;
+  beat_advanced_to?: number | null;
+}
+
+export interface ReplyActionResult {
+  player_reply: PostReplyView;
+  npc_followup?: PostReplyView | null;
+  engine_source: string;
+  beat_advanced_to?: number | null;
 }
 
 export interface TimeAdvanceResult {
@@ -320,4 +361,5 @@ export interface TimeAdvanceResult {
   fired_events: string[];
   consolidated_reflections: number;
   new_posts_generated: number;
+  engine_source: string;
 }

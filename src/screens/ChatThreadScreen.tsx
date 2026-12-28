@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Brain, Dices, Info, Send } from "lucide-react";
-import { api } from "../api";
+import { api, formatEngineLabel } from "../api";
 import { Avatar, VerifiedBadge } from "../components/Avatar";
 import { MemoryInspectorDrawer } from "../components/MemoryInspectorDrawer";
 import { TimeControlSheet } from "../components/TimeControlSheet";
@@ -59,7 +59,12 @@ export function ChatThreadScreen({
     try {
       const res = await api.sendDm(threadId, text);
       setClock(res.clock);
-      if (res.npc_status_note) setStatusNote(res.npc_status_note);
+      const notes: string[] = [];
+      if (res.npc_status_note) notes.push(res.npc_status_note);
+      if (res.engine_source === "http_fallback") notes.push("HTTP unreachable — replied via Offline Sim");
+      else if (res.engine_source === "local_http") notes.push(`via ${formatEngineLabel(res.engine_source)}`);
+      if (res.beat_advanced_to) notes.push(`Beat ${res.beat_advanced_to} unlocked!`);
+      setStatusNote(notes.length > 0 ? notes.join(" · ") : null);
       await load();
       await onStoryUpdated();
     } finally {
@@ -188,7 +193,23 @@ export function ChatThreadScreen({
 
         {statusNote && (
           <div className="mx-auto mt-2 max-w-xs rounded-xl border border-[#262626] bg-[#181B22] px-3 py-2 text-center text-[11px] text-[#9CA3AF]">
-            {statusNote}
+            <div>{statusNote}</div>
+            {npc?.availability === "asleep" && (
+              <div className="mt-2 flex justify-center gap-2">
+                <button
+                  onClick={() => handleAdvance(30)}
+                  className="rounded-full border border-[#262626] bg-[#222630] px-3 py-1 text-[10px] font-medium text-[#F3F5F7]"
+                >
+                  Wait +30m
+                </button>
+                <button
+                  onClick={() => handleAdvance(0, "sleep")}
+                  className="rounded-full bg-[#2F80ED] px-3 py-1 text-[10px] font-semibold text-white"
+                >
+                  Sleep → 08:00
+                </button>
+              </div>
+            )}
           </div>
         )}
         <div ref={endRef} />

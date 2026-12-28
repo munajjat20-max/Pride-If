@@ -13,8 +13,10 @@ const CHIPS = [
 
 export function NotificationsScreen({
   onReadAll,
+  onOpenPost,
 }: {
   onReadAll: () => Promise<void>;
+  onOpenPost: (postId: number) => void;
 }) {
   const [filter, setFilter] = useState("all");
   const [items, setItems] = useState<NotificationView[]>([]);
@@ -58,7 +60,7 @@ export function NotificationsScreen({
           const isEvent = n.kind === "event";
           const isGossip = n.kind === "gossip";
           return (
-            <div key={n.id} className="flex gap-3.5 px-4 py-4">
+            <button key={n.id} onClick={() => n.target_post_id && onOpenPost(n.target_post_id)} className="flex w-full gap-3.5 px-4 py-4 text-left active:bg-[#181B22]">
               <div className="relative shrink-0">
                 {isEvent ? (
                   <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#222630] text-[#F3F5F7]">
@@ -113,7 +115,7 @@ export function NotificationsScreen({
                   )}
                 </p>
               </div>
-            </div>
+            </button>
           );
         })}
 

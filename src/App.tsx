@@ -24,6 +24,7 @@ export default function App() {
   const [stories, setStories] = useState<StorySummary[]>([]);
   const [activeStory, setActiveStory] = useState<StorySummary | null>(null);
   const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
+  const [focusPostId, setFocusPostId] = useState<number | null>(null);
   const [screen, setScreen] = useState<Screen>({ kind: "hub", tab: "home" });
   const [prevScreen, setPrevScreen] = useState<Screen>({ kind: "hub", tab: "home" });
 
@@ -45,10 +46,10 @@ export default function App() {
     refreshHub();
   }, []);
 
-  const openStory = async (s: StorySummary) => {
+  const openStory = async (s: StorySummary, initialTab: StoryTab = "feed") => {
     const loaded = await api.loadStory(s.id);
     setActiveStory(loaded);
-    setScreen({ kind: "story", tab: "feed" });
+    setScreen({ kind: "story", tab: initialTab });
   };
 
   const openSettings = () => {
@@ -125,6 +126,8 @@ export default function App() {
           {screen.tab === "feed" && (
             <FeedScreen
               story={activeStory}
+              focusPostId={focusPostId}
+              onFocusHandled={() => setFocusPostId(null)}
               onExitHome={async () => {
                 await refreshHub();
                 setScreen({ kind: "hub", tab: "home" });
@@ -141,7 +144,15 @@ export default function App() {
               }
             />
           )}
-          {screen.tab === "notifications" && <NotificationsScreen onReadAll={refreshHub} />}
+          {screen.tab === "notifications" && (
+            <NotificationsScreen
+              onReadAll={refreshHub}
+              onOpenPost={(postId) => {
+                setFocusPostId(postId);
+                setScreen({ kind: "story", tab: "feed" });
+              }}
+            />
+          )}
           {screen.tab === "profile" && <ProfileScreen onOpenSettings={openSettings} />}
         </div>
         <StoryBottomNav
@@ -175,7 +186,8 @@ export default function App() {
             modelStatus={modelStatus}
             searchMode={hubTab === "search"}
             onCreateOwn={() => setScreen({ kind: "builder" })}
-            onOpenStory={openStory}
+            onOpenStory={(s) => openStory(s, "feed")}
+            onOpenNotifications={(s) => openStory(s, "notifications")}
             onOpenSettings={openSettings}
             onReload={refreshHub}
           />

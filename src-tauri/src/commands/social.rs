@@ -1,17 +1,26 @@
 use rusqlite::{params, Connection};
 use tauri::State;
 
-use crate::ai::engine::{generate_dm_reply, generate_social_post, DmGenInput};
-use crate::commands::clock::advance_clock_and_simulate;
-use crate::db::memory::{format_memories_for_prompt, insert_memory, record_raw_event, retrieve_scored_memories, NewMemory};
+use crate::ai::engine::{
+    evaluate_arc_progress, generate_blank_slate_profile, generate_dm_reply, generate_post_reply,
+    generate_social_post, DmGenInput,
+};
+use crate::commands::clock::run_advance_time_inner;
+use crate::db::memory::{
+    format_memories_for_prompt, insert_memory, record_raw_event, retrieve_scored_memories, NewMemory,
+};
 use crate::db::sanitize::strip_control_tokens;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    DmMessageView, DmSendResult, DmThreadView, NotificationView, PostReplyView, PostView,
+    DmMessageView, DmSendResult, DmThreadView, NotificationView, PostActionResult, PostReplyView,
+    PostView, ReplyActionResult,
 };
-use crate::sim::clock::{compute_clock, current_clock, format_relative_minutes, real_unix_now, set_elapsed_minutes};
-use crate::sim::consolidation::update_blank_slate_if_needed;
-use crate::sim::director::offline_generate_reply_to_post;
+use crate::sim::arcs::check_and_advance_beat;
+use crate::sim::clock::{
+    compute_clock, current_clock, format_relative_minutes, real_unix_now, set_elapsed_minutes,
+};
+use crate::sim::consolidation::{collect_blank_slate_context, commit_blank_slate_profile};
+use crate::sim::director::get_recent_post_openers;
 use crate::sim::epistemic::{fanout_public_memory, maybe_leak_rumor};
 use crate::sim::schedules::get_live_availability;
 use crate::sim::stats::{compute_post_engagement, derive_relationship_label};
@@ -50,7 +59,11 @@ fn fetch_replies_for_post(conn: &Connection, post_id: i64) -> AppResult<Vec<Post
     Ok(out)
 }
 
-pub fn query_posts(conn: &Connection, author_filter: Option<&str>, limit: i64) -> AppResult<Vec<PostView>> {
+pub fn query_posts(
+    conn: &Connection,
+    author_filter: Option<&str>,
+    limit: i64,
+) -> AppResult<Vec<PostView>> {
     let clock = current_clock(conn)?;
     let mut posts_raw = Vec::new();
     let sql = if author_filter.is_some() {
@@ -134,88 +147,186 @@ pub fn create_post(
     state: State<'_, AppState>,
     content: String,
     topic_tag: Option<String>,
-) -> AppResult<PostView> {
+) -> AppResult<PostActionResult> {
     let clean_text = strip_control_tokens(&content);
     if clean_text.is_empty() {
         return Err(AppError::Validation("Post content cannot be empty.".into()));
     }
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?
+        .clone();
+
+    // Phase 1: insert post, fan out public memory, gather reactor NPC context
+    let (
+        story_id,
+        story_title,
+        clock,
+        post_id,
+        ev_id,
+        player_id,
+        player_handle,
+        reactor_info,
+        active_beat_info,
+        blank_ctx,
+    ) = {
+        let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+        let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+        let conn = &active.conn;
+
+        let old_clock = current_clock(conn)?;
+        let clock = set_elapsed_minutes(conn, old_clock.elapsed_minutes + 15, real_unix_now())?;
+        let story_title: String = conn.query_row("SELECT title FROM story_meta LIMIT 1", [], |r| r.get(0))?;
+        let (player_id, player_handle, followers, aura): (String, String, i64, f64) = conn.query_row(
+            "SELECT id, handle, followers, aura FROM characters WHERE is_player = 1 LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+
+        let (likes, reposts) = compute_post_engagement(followers, aura, "drama", clock.elapsed_minutes);
+        conn.execute(
+            "INSERT INTO posts (author_id, content, mood, topic_tag, game_day, game_time_label, created_at_min, likes_count, reposts_count, is_gossip_post)
+             VALUES (?1,?2,'neutral',?3,?4,?5,?6,?7,?8,0)",
+            params![
+                player_id,
+                clean_text,
+                topic_tag.as_deref().unwrap_or("post"),
+                clock.game_day,
+                clock.display_label,
+                clock.elapsed_minutes,
+                likes,
+                reposts
+            ],
+        )?;
+        let post_id = conn.last_insert_rowid();
+
+        let ev_id = record_raw_event(
+            conn,
+            &clock,
+            "post",
+            Some(&player_id),
+            "public",
+            Some("Feed"),
+            &serde_json::json!({ "post_id": post_id, "content": clean_text }).to_string(),
+        )?;
+
+        fanout_public_memory(
+            conn,
+            &player_id,
+            None,
+            &clock,
+            "Feed",
+            5,
+            Some(ev_id),
+            "post",
+            &format!("@{} posted: {}", player_handle, clean_text),
+        )?;
+
+        let reactor: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT id, name, handle, behavior FROM characters WHERE is_player = 0 ORDER BY last_posted_min ASC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok();
+        let reactor_info = if let Some((rid, rname, rhandle, rbeh)) = reactor {
+            let scored = retrieve_scored_memories(conn, &rid, &clean_text, clock.elapsed_minutes, 3)?;
+            let block = format_memories_for_prompt(&scored);
+            Some((rid, rname, rhandle, rbeh, block))
+        } else {
+            None
+        };
+
+        conn.execute("UPDATE story_meta SET player_action_count = player_action_count + 1", [])?;
+        let active_beat_info: Option<(String, String)> = conn
+            .query_row(
+                "SELECT title, objective_text FROM beats WHERE status = 'active' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let blank_ctx = collect_blank_slate_context(conn)?;
+
+        (
+            active.story_id.clone(),
+            story_title,
+            clock,
+            post_id,
+            ev_id,
+            player_id,
+            player_handle,
+            reactor_info,
+            active_beat_info,
+            blank_ctx,
+        )
+    };
+
+    // Phase 2: call LLM outside DB Mutex
+    let mut engine_source = "offline_sim".to_string();
+    let mut last_latency = None;
+    let mut last_error = None;
+
+    let reply_out = reactor_info.as_ref().map(|(_, rname, rhandle, rbeh, mem_block)| {
+        let res = generate_post_reply(
+            &settings,
+            &story_title,
+            rname,
+            rhandle,
+            rbeh,
+            &player_handle,
+            &clean_text,
+            mem_block,
+            &clock,
+        );
+        engine_source = res.meta.source.clone();
+        last_latency = res.meta.latency_ms;
+        last_error = res.meta.error.clone();
+        res
+    });
+
+    let arc_eval = active_beat_info.as_ref().map(|(bt, obj)| {
+        evaluate_arc_progress(
+            &settings,
+            bt,
+            obj,
+            &format!("@{} posted on the timeline: {}", player_handle, clean_text),
+            8,
+        )
+    });
+
+    let blank_update = blank_ctx.map(|ctx| {
+        let text = generate_blank_slate_profile(&settings, &ctx.recent_actions, &ctx.fallback_profile);
+        (ctx.player_id, text)
+    });
+
+    state.record_telemetry(&engine_source, last_latency, last_error);
+
+    // Phase 3: commit reply, stats, memory, arc advance
+    let cp_dir = state.checkpoints_dir(&story_id);
     let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
     let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
     let conn = &active.conn;
 
-    let old_clock = current_clock(conn)?;
-    let clock = set_elapsed_minutes(conn, old_clock.elapsed_minutes + 15, real_unix_now())?;
-    let (player_id, player_name, player_handle, followers, aura): (String, String, String, i64, f64) =
-        conn.query_row(
-            "SELECT id, name, handle, followers, aura FROM characters WHERE is_player = 1 LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
-
-    let (likes, reposts) = compute_post_engagement(followers, aura, "drama", clock.elapsed_minutes);
-    conn.execute(
-        "INSERT INTO posts (author_id, content, mood, topic_tag, game_day, game_time_label, created_at_min, likes_count, reposts_count, is_gossip_post)
-         VALUES (?1,?2,'neutral',?3,?4,?5,?6,?7,?8,0)",
-        params![
-            player_id,
-            clean_text,
-            topic_tag.as_deref().unwrap_or("post"),
-            clock.game_day,
-            clock.display_label,
-            clock.elapsed_minutes,
-            likes,
-            reposts
-        ],
-    )?;
-    let post_id = conn.last_insert_rowid();
-
-    let ev_id = record_raw_event(
-        conn,
-        &clock,
-        "post",
-        Some(&player_id),
-        "public",
-        Some("Feed"),
-        &serde_json::json!({ "post_id": post_id, "content": clean_text }).to_string(),
-    )?;
-
-    fanout_public_memory(
-        conn,
-        &player_id,
-        None,
-        &clock,
-        "Feed",
-        5,
-        Some(ev_id),
-        "post",
-        &format!("@{} posted: {}", player_handle, clean_text),
-    )?;
-
-    // One NPC reacts automatically
-    let reactor: Option<(String, String, String)> = conn
-        .query_row(
-            "SELECT id, name, behavior FROM characters WHERE is_player = 0 ORDER BY last_posted_min ASC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok();
-    if let Some((rid, rname, rbeh)) = reactor {
-        let (rep_text, _, aura_d, humor_d, note) =
-            offline_generate_reply_to_post(&rname, &rbeh, &clean_text, &clock);
+    if let (Some((rid, rname, _, _, _)), Some(rep)) = (reactor_info, reply_out) {
         conn.execute(
             "INSERT INTO post_replies (post_id, author_id, content, game_day, game_time_label, created_at_min, likes_count)
              VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![post_id, rid, rep_text, clock.game_day, clock.display_label, clock.elapsed_minutes + 2, 8],
+            params![post_id, rid, rep.reply, clock.game_day, clock.display_label, clock.elapsed_minutes + 2, 8],
         )?;
         let actors = serde_json::to_string(&vec![rname.clone()])?;
         conn.execute(
             "INSERT INTO notifications (kind, actor_names_json, target_post_id, preview_text, game_day, game_time_label, created_at_min, is_read)
              VALUES ('reply', ?1, ?2, ?3, ?4, ?5, ?6, 0)",
-            params![actors, post_id, format!("{}: {}", rname, rep_text), clock.game_day, clock.display_label, clock.elapsed_minutes + 2],
+            params![actors, post_id, format!("{}: {}", rname, rep.reply), clock.game_day, clock.display_label, clock.elapsed_minutes + 2],
         )?;
         conn.execute(
             "UPDATE characters SET aura = MIN(100.0, MAX(0.0, aura + ?1)), humor = MIN(100.0, MAX(0.0, humor + ?2)), followers = followers + 12 WHERE id = ?3",
-            params![aura_d, humor_d, player_id],
+            params![rep.aura_delta, rep.humor_delta, player_id],
+        )?;
+        conn.execute(
+            "UPDATE relationships SET affinity = MIN(100, MAX(-100, affinity + ?1)) WHERE char_a_id = ?2 AND char_b_id = ?3",
+            params![rep.affinity_delta, player_id, rid],
         )?;
         insert_memory(
             conn,
@@ -227,26 +338,43 @@ pub fn create_post(
                 memory_kind: "episodic",
                 visibility: "public",
                 confidence: 1.0,
-                importance: 4,
+                importance: rep.importance,
                 emotional_salience: 0.4,
                 is_pinned: false,
                 source_event_id: Some(ev_id),
                 source_type: "reply",
-                memory_text: &note,
+                memory_text: &rep.memory_note,
             },
         )?;
     }
 
-    conn.execute("UPDATE story_meta SET player_action_count = player_action_count + 1", [])?;
-    conn.execute(
-        "UPDATE beats SET progress_pct = MIN(100, progress_pct + 8) WHERE status = 'active'",
-        [],
-    )?;
-    update_blank_slate_if_needed(conn)?;
-    let _ = player_name;
+    if let Some((pid, text)) = blank_update {
+        commit_blank_slate_profile(conn, &pid, &text)?;
+    }
 
-    let all = query_posts(conn, None, 1)?;
-    all.into_iter().next().ok_or_else(|| AppError::NotFound("Created post missing".into()))
+    let (delta_p, recap_b, trigger_alt) = match arc_eval {
+        Some(ev) => (ev.delta_progress, ev.recap_bullet, ev.trigger_alt_path),
+        None => (8, None, false),
+    };
+    let beat_advanced_to = check_and_advance_beat(
+        conn,
+        &cp_dir,
+        &clock,
+        delta_p,
+        recap_b.as_deref(),
+        trigger_alt,
+    )?;
+
+    let post = query_posts(conn, None, 1)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::NotFound("Created post missing".into()))?;
+
+    Ok(PostActionResult {
+        post,
+        engine_source,
+        beat_advanced_to,
+    })
 }
 
 #[tauri::command]
@@ -254,72 +382,193 @@ pub fn reply_post(
     state: State<'_, AppState>,
     post_id: i64,
     content: String,
-) -> AppResult<PostReplyView> {
+) -> AppResult<ReplyActionResult> {
     let clean_text = strip_control_tokens(&content);
     if clean_text.is_empty() {
         return Err(AppError::Validation("Reply cannot be empty.".into()));
     }
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?
+        .clone();
+
+    // Phase 1
+    let (
+        story_id,
+        story_title,
+        clock,
+        player_reply,
+        player_id,
+        player_handle,
+        author_followup_ctx,
+    ) = {
+        let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+        let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+        let conn = &active.conn;
+
+        let old_clock = current_clock(conn)?;
+        let clock = set_elapsed_minutes(conn, old_clock.elapsed_minutes + 6, real_unix_now())?;
+        let story_title: String = conn.query_row("SELECT title FROM story_meta LIMIT 1", [], |r| r.get(0))?;
+        let (player_id, player_name, player_handle, player_gender): (String, String, String, String) =
+            conn.query_row(
+                "SELECT id, name, handle, gender_type FROM characters WHERE is_player = 1 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let (post_author_id, post_content): (String, String) = conn.query_row(
+            "SELECT author_id, content FROM posts WHERE id = ?1",
+            params![post_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        conn.execute(
+            "INSERT INTO post_replies (post_id, author_id, content, game_day, game_time_label, created_at_min, likes_count)
+             VALUES (?1,?2,?3,?4,?5,?6,1)",
+            params![post_id, player_id, clean_text, clock.game_day, clock.display_label, clock.elapsed_minutes],
+        )?;
+        let reply_id = conn.last_insert_rowid();
+
+        let ev_id = record_raw_event(
+            conn,
+            &clock,
+            "reply",
+            Some(&player_id),
+            "public",
+            Some("Reply Thread"),
+            &serde_json::json!({ "post_id": post_id, "reply_id": reply_id, "content": clean_text }).to_string(),
+        )?;
+
+        fanout_public_memory(
+            conn,
+            &player_id,
+            Some(&post_author_id),
+            &clock,
+            "Reply Thread",
+            4,
+            Some(ev_id),
+            "reply",
+            &format!("@{} replied on a post: {}", player_handle, clean_text),
+        )?;
+
+        conn.execute(
+            "UPDATE characters SET humor = MIN(100.0, humor + 0.5), aura = MIN(100.0, aura + 0.3) WHERE id = ?1",
+            params![player_id],
+        )?;
+        conn.execute("UPDATE story_meta SET player_action_count = player_action_count + 1", [])?;
+
+        // Prepare NPC follow-up if replying to an awake NPC post
+        let followup = if post_author_id != player_id {
+            let avail = get_live_availability(conn, &post_author_id, &clock);
+            if avail.availability != "asleep" {
+                let row: Option<(String, String, String, String, String)> = conn
+                    .query_row(
+                        "SELECT id, name, handle, gender_type, behavior FROM characters WHERE id = ?1",
+                        params![post_author_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .ok();
+                if let Some((aid, aname, ahandle, agender, abeh)) = row {
+                    let mems = retrieve_scored_memories(conn, &aid, &clean_text, clock.elapsed_minutes, 3)?;
+                    Some((aid, aname, ahandle, agender, abeh, format_memories_for_prompt(&mems), post_content))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let player_reply = PostReplyView {
+            id: reply_id,
+            post_id,
+            author_id: player_id.clone(),
+            author_name: player_name,
+            author_handle: player_handle.clone(),
+            author_verified: true,
+            author_gender: player_gender,
+            content: clean_text.clone(),
+            game_day: clock.game_day,
+            game_time_label: clock.display_label.clone(),
+            created_at_min: clock.elapsed_minutes,
+            likes_count: 1,
+        };
+
+        (active.story_id.clone(), story_title, clock, player_reply, player_id, player_handle, followup)
+    };
+
+    // Phase 2: optional NPC follow-up via LLM outside Mutex
+    let mut engine_source = "offline_sim".to_string();
+    let followup_out = author_followup_ctx.as_ref().map(|(_, aname, ahandle, _, abeh, mem_block, post_text)| {
+        let context_text = format!("On your post \"{}\", @{} replied: {}", post_text, player_handle, clean_text);
+        let res = generate_post_reply(
+            &settings,
+            &story_title,
+            aname,
+            ahandle,
+            abeh,
+            &player_handle,
+            &context_text,
+            mem_block,
+            &clock,
+        );
+        engine_source = res.meta.source.clone();
+        state.record_telemetry(&res.meta.source, res.meta.latency_ms, res.meta.error.clone());
+        res
+    });
+
+    // Phase 3: commit
+    let cp_dir = state.checkpoints_dir(&story_id);
     let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
     let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
     let conn = &active.conn;
 
-    let old_clock = current_clock(conn)?;
-    let clock = set_elapsed_minutes(conn, old_clock.elapsed_minutes + 6, real_unix_now())?;
-    let (player_id, player_name, player_handle, player_gender): (String, String, String, String) =
-        conn.query_row(
-            "SELECT id, name, handle, gender_type FROM characters WHERE is_player = 1 LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    let npc_followup = if let (Some((aid, aname, ahandle, agender, _, _, _)), Some(rep)) =
+        (author_followup_ctx, followup_out)
+    {
+        conn.execute(
+            "INSERT INTO post_replies (post_id, author_id, content, game_day, game_time_label, created_at_min, likes_count)
+             VALUES (?1,?2,?3,?4,?5,?6,3)",
+            params![post_id, aid, rep.reply, clock.game_day, clock.display_label, clock.elapsed_minutes + 1],
         )?;
-    let post_author_id: String = conn.query_row(
-        "SELECT author_id FROM posts WHERE id = ?1",
-        params![post_id],
-        |r| r.get(0),
-    )?;
+        let fid = conn.last_insert_rowid();
+        let actors = serde_json::to_string(&vec![aname.clone()])?;
+        conn.execute(
+            "INSERT INTO notifications (kind, actor_names_json, target_post_id, preview_text, game_day, game_time_label, created_at_min, is_read)
+             VALUES ('reply', ?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![actors, post_id, format!("{}: {}", aname, rep.reply), clock.game_day, clock.display_label, clock.elapsed_minutes + 1],
+        )?;
+        conn.execute(
+            "UPDATE relationships SET affinity = MIN(100, MAX(-100, affinity + ?1)) WHERE char_a_id = ?2 AND char_b_id = ?3",
+            params![rep.affinity_delta, player_id, aid],
+        )?;
+        Some(PostReplyView {
+            id: fid,
+            post_id,
+            author_id: aid,
+            author_name: aname,
+            author_handle: ahandle,
+            author_verified: true,
+            author_gender: agender,
+            content: rep.reply,
+            game_day: clock.game_day,
+            game_time_label: clock.display_label.clone(),
+            created_at_min: clock.elapsed_minutes + 1,
+            likes_count: 3,
+        })
+    } else {
+        None
+    };
 
-    conn.execute(
-        "INSERT INTO post_replies (post_id, author_id, content, game_day, game_time_label, created_at_min, likes_count)
-         VALUES (?1,?2,?3,?4,?5,?6,1)",
-        params![post_id, player_id, clean_text, clock.game_day, clock.display_label, clock.elapsed_minutes],
-    )?;
-    let reply_id = conn.last_insert_rowid();
+    let beat_advanced_to = check_and_advance_beat(conn, &cp_dir, &clock, 6, None, false)?;
 
-    fanout_public_memory(
-        conn,
-        &player_id,
-        Some(&post_author_id),
-        &clock,
-        "Reply Thread",
-        4,
-        None,
-        "reply",
-        &format!("@{} replied on a post: {}", player_handle, clean_text),
-    )?;
-
-    conn.execute(
-        "UPDATE characters SET humor = MIN(100.0, humor + 0.5), aura = MIN(100.0, aura + 0.3) WHERE id = ?1",
-        params![player_id],
-    )?;
-    conn.execute("UPDATE story_meta SET player_action_count = player_action_count + 1", [])?;
-    conn.execute(
-        "UPDATE beats SET progress_pct = MIN(100, progress_pct + 5) WHERE status = 'active'",
-        [],
-    )?;
-    update_blank_slate_if_needed(conn)?;
-
-    Ok(PostReplyView {
-        id: reply_id,
-        post_id,
-        author_id: player_id,
-        author_name: player_name,
-        author_handle: player_handle,
-        author_verified: true,
-        author_gender: player_gender,
-        content: clean_text,
-        game_day: clock.game_day,
-        game_time_label: clock.display_label,
-        created_at_min: clock.elapsed_minutes,
-        likes_count: 1,
+    Ok(ReplyActionResult {
+        player_reply,
+        npc_followup,
+        engine_source,
+        beat_advanced_to,
     })
 }
 
@@ -527,14 +776,17 @@ pub fn send_dm(
     if clean_text.is_empty() {
         return Err(AppError::Validation("Message cannot be empty.".into()));
     }
-    let settings = state.settings.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?.clone();
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?
+        .clone();
 
-    // Phase 1: write player message, check schedule, prepare prompt context while holding lock
     let (
+        story_id,
         story_title,
         difficulty,
         player_id,
-        player_name,
         player_handle,
         player_view,
         npc_id,
@@ -555,6 +807,8 @@ pub fn send_dm(
         recent_history,
         asleep_breakthrough,
         delayed_note,
+        active_beat_info,
+        blank_ctx,
     ) = {
         let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
         let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
@@ -630,7 +884,7 @@ pub fn send_dm(
             thread_id: thread_id.clone(),
             sender_id: player_id.clone(),
             is_player: true,
-            sender_name: player_name.clone(),
+            sender_name: player_name,
             content: clean_text.clone(),
             delivery_state: delivery.to_string(),
             game_day: clock.game_day,
@@ -654,6 +908,8 @@ pub fn send_dm(
                 npc_reply: None,
                 clock,
                 npc_status_note: Some(note),
+                engine_source: "scheduled".to_string(),
+                beat_advanced_to: None,
             });
         }
 
@@ -675,7 +931,6 @@ pub fn send_dm(
             }
         }
         hist_lines.reverse();
-        let recent_history = hist_lines.join("\n");
 
         let delayed_note = if avail.availability == "busy" {
             Some(format!("Replying during {}", avail.activity))
@@ -685,15 +940,26 @@ pub fn send_dm(
             None
         };
 
+        let active_beat_info: Option<(String, String)> = conn
+            .query_row(
+                "SELECT title, objective_text FROM beats WHERE status = 'active' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let blank_ctx = collect_blank_slate_context(conn)?;
+
         (
-            story_title, difficulty, player_id, player_name, player_handle, player_view,
+            active.story_id.clone(),
+            story_title, difficulty, player_id, player_handle, player_view,
             npc_id, npc_name, npc_handle, npc_gender, npc_desc, npc_behavior,
             affinity, trust, tension, romance_state, rel_label, clock, player_msg_view,
-            memories_block, first_mem_hint, recent_history, asleep_breakthrough, delayed_note,
+            memories_block, first_mem_hint, hist_lines.join("\n"), asleep_breakthrough, delayed_note,
+            active_beat_info, blank_ctx,
         )
     };
 
-    // Phase 2: run AI generation OUTSIDE the DB Mutex
+    // Phase 2: AI calls OUTSIDE DB Mutex
     let gen = generate_dm_reply(
         &settings,
         DmGenInput {
@@ -717,8 +983,24 @@ pub fn send_dm(
             was_asleep_breakthrough: asleep_breakthrough,
         },
     );
+    let engine_source = gen.meta.source.clone();
+    state.record_telemetry(&gen.meta.source, gen.meta.latency_ms, gen.meta.error.clone());
 
-    // Phase 3: commit reply, stats, private memories, and rumor check
+    let arc_eval = if gen.importance >= 5 {
+        active_beat_info.as_ref().map(|(bt, obj)| {
+            evaluate_arc_progress(&settings, bt, obj, &gen.new_memory, 12)
+        })
+    } else {
+        None
+    };
+
+    let blank_update = blank_ctx.map(|ctx| {
+        let text = generate_blank_slate_profile(&settings, &ctx.recent_actions, &ctx.fallback_profile);
+        (ctx.player_id, text)
+    });
+
+    // Phase 3: commit
+    let cp_dir = state.checkpoints_dir(&story_id);
     let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
     let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
     let conn = &active.conn;
@@ -761,7 +1043,6 @@ pub fn send_dm(
                 memory_text: &gen.new_memory,
             },
         )?;
-        // Also store symmetric copy for player's memory inspector
         let _ = insert_memory(
             conn,
             NewMemory {
@@ -816,12 +1097,22 @@ pub fn send_dm(
         &gen.new_memory,
     )?;
 
-    conn.execute(
-        "UPDATE beats SET progress_pct = MIN(100, progress_pct + ?1) WHERE status = 'active'",
-        params![if gen.importance >= 6 { 12 } else { 5 }],
+    if let Some((pid, text)) = blank_update {
+        commit_blank_slate_profile(conn, &pid, &text)?;
+    }
+
+    let (delta_p, recap_b, trigger_alt) = match arc_eval {
+        Some(ev) => (ev.delta_progress, ev.recap_bullet, ev.trigger_alt_path),
+        None => (if gen.importance >= 6 { 12 } else { 5 }, None, false),
+    };
+    let beat_advanced_to = check_and_advance_beat(
+        conn,
+        &cp_dir,
+        &clock,
+        delta_p,
+        recap_b.as_deref(),
+        trigger_alt,
     )?;
-    update_blank_slate_if_needed(conn)?;
-    let _ = player_name;
 
     Ok(DmSendResult {
         player_message: player_msg_view,
@@ -843,6 +1134,8 @@ pub fn send_dm(
         }),
         clock,
         npc_status_note: delayed_note,
+        engine_source,
+        beat_advanced_to,
     })
 }
 
@@ -895,29 +1188,47 @@ pub fn mark_notifications_read(state: State<'_, AppState>) -> AppResult<()> {
 pub fn trigger_event(
     state: State<'_, AppState>,
     custom_prompt: Option<String>,
-) -> AppResult<PostView> {
-    let settings = state.settings.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?.clone();
-    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
-    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
-    let conn = &active.conn;
+) -> AppResult<PostActionResult> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?
+        .clone();
 
-    let adv = advance_clock_and_simulate(conn, &settings, 90)?;
+    let adv = run_advance_time_inner(&state, &settings, 90, None)?;
     let clock = adv.clock;
-    let (story_title, player_id, player_handle): (String, String, String) = (
-        conn.query_row("SELECT title FROM story_meta LIMIT 1", [], |r| r.get(0))?,
-        conn.query_row("SELECT id FROM characters WHERE is_player = 1 LIMIT 1", [], |r| r.get(0))?,
-        conn.query_row("SELECT handle FROM characters WHERE is_player = 1 LIMIT 1", [], |r| r.get(0))?,
-    );
-    let (nid, name, handle, gender, behavior, followers, aura): (
-        String, String, String, String, String, i64, f64,
-    ) = conn.query_row(
-        "SELECT id, name, handle, gender_type, behavior, followers, aura FROM characters WHERE is_player = 0 ORDER BY last_posted_min ASC LIMIT 1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-    )?;
 
-    let clean_topic = custom_prompt.as_deref().map(strip_control_tokens).filter(|s| !s.is_empty());
-    let (content, mood, _) = generate_social_post(
+    // Phase 1: gather NPC + anti-rep openers
+    let (story_id, story_title, player_id, player_handle, nid, name, handle, gender, behavior, followers, aura, recent_openers, active_beat_info) = {
+        let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+        let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+        let conn = &active.conn;
+        let story_title: String = conn.query_row("SELECT title FROM story_meta LIMIT 1", [], |r| r.get(0))?;
+        let (player_id, player_handle): (String, String) = conn.query_row(
+            "SELECT id, handle FROM characters WHERE is_player = 1 LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (nid, name, handle, gender, behavior, followers, aura): (
+            String, String, String, String, String, i64, f64,
+        ) = conn.query_row(
+            "SELECT id, name, handle, gender_type, behavior, followers, aura FROM characters WHERE is_player = 0 ORDER BY last_posted_min ASC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )?;
+        let recent_openers = get_recent_post_openers(conn, 6);
+        let beat_info: Option<(String, String)> = conn
+            .query_row("SELECT title, objective_text FROM beats WHERE status = 'active' LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok();
+        (active.story_id.clone(), story_title, player_id, player_handle, nid, name, handle, gender, behavior, followers, aura, recent_openers, beat_info)
+    };
+
+    // Phase 2: generate event post & arc evaluation outside Mutex
+    let clean_topic = custom_prompt
+        .as_deref()
+        .map(strip_control_tokens)
+        .filter(|s| !s.is_empty());
+    let post_gen = generate_social_post(
         &settings,
         &story_title,
         &name,
@@ -928,57 +1239,72 @@ pub fn trigger_event(
         &clock,
         clock.elapsed_minutes + 31,
         clean_topic.as_deref(),
+        &recent_openers,
     );
+    let engine_source = post_gen.meta.source.clone();
+    state.record_telemetry(&post_gen.meta.source, post_gen.meta.latency_ms, post_gen.meta.error.clone());
+
+    let arc_eval = active_beat_info.as_ref().map(|(bt, obj)| {
+        evaluate_arc_progress(&settings, bt, obj, &post_gen.content, 18)
+    });
+
+    // Phase 3: commit
+    let cp_dir = state.checkpoints_dir(&story_id);
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let conn = &active.conn;
+
     let (likes, reposts) = compute_post_engagement(followers, aura, "drama", clock.elapsed_minutes + 11);
     conn.execute(
         "INSERT INTO posts (author_id, content, mood, topic_tag, target_char_id, game_day, game_time_label, created_at_min, likes_count, reposts_count, is_gossip_post)
          VALUES (?1,?2,?3,'event',?4,?5,?6,?7,?8,?9,1)",
-        params![nid, content, mood, player_id, clock.game_day, clock.display_label, clock.elapsed_minutes, likes, reposts],
+        params![nid, post_gen.content, post_gen.mood, player_id, clock.game_day, clock.display_label, clock.elapsed_minutes, likes, reposts],
     )?;
+    let event_post_id = conn.last_insert_rowid();
     conn.execute(
         "UPDATE characters SET last_posted_min = ?1 WHERE id = ?2",
         params![clock.elapsed_minutes, nid],
     )?;
+    fanout_public_memory(
+        conn,
+        &nid,
+        Some(&player_id),
+        &clock,
+        "Timeline Event",
+        post_gen.importance.max(5),
+        None,
+        "event",
+        &post_gen.memory_note,
+    )?;
+
     let actors = serde_json::to_string(&vec![name])?;
     conn.execute(
-        "INSERT INTO notifications (kind, actor_names_json, preview_text, game_day, game_time_label, created_at_min, is_read)
-         VALUES ('event', ?1, ?2, ?3, ?4, ?5, 0)",
-        params![actors, content, clock.game_day, clock.display_label, clock.elapsed_minutes],
-    )?;
-    conn.execute(
-        "INSERT INTO story_recap (beat_id, game_day, game_time_label, created_at_min, bullet_text)
-         VALUES ((SELECT current_beat_id FROM story_meta LIMIT 1), ?1, ?2, ?3, ?4)",
-        params![clock.game_day, clock.display_label, clock.elapsed_minutes, content],
-    )?;
-    conn.execute(
-        "UPDATE beats SET progress_pct = MIN(100, progress_pct + 18) WHERE status = 'active'",
-        [],
+        "INSERT INTO notifications (kind, actor_names_json, target_post_id, preview_text, game_day, game_time_label, created_at_min, is_read)
+         VALUES ('event', ?1, ?2, ?3, ?4, ?5, ?6, 0)",
+        params![actors, event_post_id, post_gen.content, clock.game_day, clock.display_label, clock.elapsed_minutes],
     )?;
 
-    // Auto advance beat when progress reaches 100
-    let active_beat: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM beats WHERE status = 'active' AND progress_pct >= 100 LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    if let Some(bid) = active_beat {
-        let next_exists: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM beats WHERE id = ?1",
-            params![bid + 1],
-            |r| r.get(0),
-        )?;
-        if next_exists > 0 {
-            conn.execute("UPDATE beats SET status = 'completed' WHERE id = ?1", params![bid])?;
-            conn.execute(
-                "UPDATE beats SET status = 'active', unlocked_at_min = ?1 WHERE id = ?2",
-                params![clock.elapsed_minutes, bid + 1],
-            )?;
-            conn.execute("UPDATE story_meta SET current_beat_id = ?1", params![bid + 1])?;
-        }
-    }
+    let (delta_p, recap_b, trigger_alt) = match arc_eval {
+        Some(ev) => (ev.delta_progress.max(10), ev.recap_bullet.or_else(|| Some(post_gen.content.clone())), ev.trigger_alt_path),
+        None => (18, Some(post_gen.content.clone()), false),
+    };
+    let beat_advanced_to = check_and_advance_beat(
+        conn,
+        &cp_dir,
+        &clock,
+        delta_p,
+        recap_b.as_deref(),
+        trigger_alt,
+    )?;
 
-    let posts = query_posts(conn, None, 1)?;
-    posts.into_iter().next().ok_or_else(|| AppError::NotFound("Event post missing".into()))
+    let post = query_posts(conn, None, 1)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::NotFound("Event post missing".into()))?;
+
+    Ok(PostActionResult {
+        post,
+        engine_source,
+        beat_advanced_to,
+    })
 }

@@ -65,6 +65,9 @@ pub fn run() {
             commands::settings::save_engine_settings,
             commands::settings::get_model_status,
             commands::settings::test_local_http,
+            commands::settings::fetch_local_http_models,
+            commands::settings::scan_local_models,
+            commands::settings::get_image_engine_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Status Local");

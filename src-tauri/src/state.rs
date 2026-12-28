@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use rusqlite::Connection;
 
+use crate::ai::coordinator::ModelCoordinator;
 use crate::error::AppResult;
 use crate::models::EngineSettings;
 
@@ -16,23 +17,29 @@ pub struct ActiveStory {
 pub struct AppState {
     pub data_dir: PathBuf,
     pub stories_dir: PathBuf,
+    pub models_dir: PathBuf,
     pub settings_path: PathBuf,
     pub active: Mutex<Option<ActiveStory>>,
     pub settings: Mutex<EngineSettings>,
+    pub coordinator: Mutex<ModelCoordinator>,
 }
 
 impl AppState {
     pub fn new(data_dir: PathBuf) -> AppResult<Self> {
         let stories_dir = data_dir.join("stories");
+        let models_dir = data_dir.join("models");
         fs::create_dir_all(&stories_dir)?;
+        fs::create_dir_all(&models_dir)?;
         let settings_path = data_dir.join("settings.json");
         let settings = load_settings(&settings_path);
         Ok(Self {
             data_dir,
             stories_dir,
+            models_dir,
             settings_path,
             active: Mutex::new(None),
             settings: Mutex::new(settings),
+            coordinator: Mutex::new(ModelCoordinator::default()),
         })
     }
 
@@ -44,6 +51,10 @@ impl AppState {
         self.story_dir(story_id).join("story.db")
     }
 
+    pub fn story_assets_dir(&self, story_id: &str) -> PathBuf {
+        self.story_dir(story_id).join("assets")
+    }
+
     pub fn checkpoints_dir(&self, story_id: &str) -> PathBuf {
         self.story_dir(story_id).join("checkpoints")
     }
@@ -52,6 +63,12 @@ impl AppState {
         let json = serde_json::to_string_pretty(s)?;
         fs::write(&self.settings_path, json)?;
         Ok(())
+    }
+
+    pub fn record_telemetry(&self, source: &str, latency_ms: Option<u64>, err: Option<String>) {
+        if let Ok(mut coord) = self.coordinator.lock() {
+            coord.record_call(source, latency_ms, err);
+        }
     }
 }
 

@@ -10,6 +10,7 @@ export function HomeScreen({
   searchMode,
   onCreateOwn,
   onOpenStory,
+  onOpenNotifications,
   onOpenSettings,
   onReload,
 }: {
@@ -18,6 +19,7 @@ export function HomeScreen({
   searchMode: boolean;
   onCreateOwn: () => void;
   onOpenStory: (s: StorySummary) => void;
+  onOpenNotifications: (s: StorySummary) => void;
   onOpenSettings: () => void;
   onReload: () => Promise<void>;
 }) {
@@ -94,7 +96,7 @@ export function HomeScreen({
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={() => latest && onOpenStory(latest)}
+            onClick={() => latest && onOpenNotifications(latest)}
             className="relative flex h-9 w-9 items-center justify-center rounded-full border border-[#262626] bg-[#181B22] text-[#F3F5F7]"
             aria-label="Notifications"
           >

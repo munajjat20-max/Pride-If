@@ -8,8 +8,16 @@ const GENDER_OPTIONS = ["Male", "Female", "Non-binary", "Custom"];
 const ROUTINES = ["Student", "Night Owl", "Athlete", "Early Bird", "Always Online"];
 const RELATIONS = ["Stranger", "Acquaintance", "Friend", "Best Friend", "Rival", "Crush", "Ex"];
 const GENRES = ["School", "Drama", "Slice of Life", "Dark Fantasy", "Sci-Fi", "Thriller"];
+const DIFFICULTIES = ["Chill", "Standard", "Chaos"];
+const FOLLOWER_PRESETS = [
+  { label: "Low-key (120)", value: 120 },
+  { label: "Known (1.5K)", value: 1500 },
+  { label: "Famous (6.5K)", value: 6500 },
+];
 
-function makeEmptyNpc(index: number): CharacterDraft & { customGender: string } {
+type NpcForm = CharacterDraft & { customGender: string };
+
+function makeEmptyNpc(index: number): NpcForm {
   return {
     name: "",
     handle: "",
@@ -19,6 +27,7 @@ function makeEmptyNpc(index: number): CharacterDraft & { customGender: string } 
     behavior: "",
     starting_relation: index === 0 ? "Acquaintance" : "Rival",
     routine_preset: "Student",
+    secret_fact: "",
   };
 }
 
@@ -32,10 +41,10 @@ export function StoryBuilderScreen({
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [genre, setGenre] = useState("School");
+  const [difficulty, setDifficulty] = useState("Standard");
+  const [autoBeats, setAutoBeats] = useState(true);
   const [startIso, setStartIso] = useState("2026-09-07T07:30");
-  const [characters, setCharacters] = useState<Array<CharacterDraft & { customGender: string }>>([
-    makeEmptyNpc(0),
-  ]);
+  const [characters, setCharacters] = useState<NpcForm[]>([makeEmptyNpc(0)]);
   const [expandedIdx, setExpandedIdx] = useState<number>(0);
 
   const [isBlankSlate, setIsBlankSlate] = useState(false);
@@ -45,6 +54,7 @@ export function StoryBuilderScreen({
   const [playerCustomGender, setPlayerCustomGender] = useState("");
   const [playerBehavior, setPlayerBehavior] = useState("");
   const [playerDescription, setPlayerDescription] = useState("");
+  const [startingFollowers, setStartingFollowers] = useState(1500);
 
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -54,6 +64,7 @@ export function StoryBuilderScreen({
       setTitle("Westbridge High");
       setDescription("Rivalries, late-night texts, and team drama at Westbridge High.");
       setGenre("School");
+      setDifficulty("Standard");
       setStartIso("2026-09-07T07:30");
       setCharacters([
         {
@@ -65,6 +76,7 @@ export function StoryBuilderScreen({
           behavior: "Dry humor in public, loyal in DMs, hates being ignored",
           starting_relation: "Acquaintance",
           routine_preset: "Athlete",
+          secret_fact: "Thinking about transferring next semester.",
         },
         {
           name: "Jared Alexander",
@@ -75,6 +87,7 @@ export function StoryBuilderScreen({
           behavior: "Loud, petty on the timeline, respects honesty",
           starting_relation: "Rival",
           routine_preset: "Athlete",
+          secret_fact: "",
         },
       ]);
       setIsBlankSlate(false);
@@ -83,6 +96,7 @@ export function StoryBuilderScreen({
       setPlayerGender("Male");
       setPlayerBehavior("Calm, sharp, observant");
       setPlayerDescription("New transfer, rumored trouble");
+      setStartingFollowers(6500);
       setExpandedIdx(0);
     } else if (preset === "blank") {
       setTitle("");
@@ -93,11 +107,12 @@ export function StoryBuilderScreen({
       setPlayerHandle("");
       setPlayerBehavior("");
       setPlayerDescription("");
+      setStartingFollowers(120);
       setExpandedIdx(0);
     }
   };
 
-  const updateNpc = (idx: number, patch: Partial<CharacterDraft & { customGender: string }>) => {
+  const updateNpc = (idx: number, patch: Partial<NpcForm>) => {
     setCharacters((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
   };
 
@@ -129,21 +144,20 @@ export function StoryBuilderScreen({
         name: c.name.trim(),
         handle: c.handle.trim(),
         gender_type:
-          c.gender_type === "Custom"
-            ? c.customGender.trim() || "Custom"
-            : c.gender_type,
+          c.gender_type === "Custom" ? c.customGender.trim() || "Custom" : c.gender_type,
         description: c.description.trim(),
         behavior: c.behavior.trim(),
         starting_relation: c.starting_relation,
         routine_preset: c.routine_preset,
+        secret_fact: c.secret_fact?.trim() || null,
       }));
       const summary = await api.createStory({
         title: title.trim(),
         description: description.trim() || `A ${genre} story.`,
         genre,
         start_iso: startIso.length === 16 ? `${startIso}:00` : startIso,
-        difficulty: "Standard",
-        auto_beats: true,
+        difficulty,
+        auto_beats: autoBeats,
         characters: resolvedChars,
         player: {
           is_blank_slate: isBlankSlate,
@@ -155,7 +169,7 @@ export function StoryBuilderScreen({
               : playerGender,
           behavior: playerBehavior.trim(),
           description: playerDescription.trim(),
-          starting_followers: 1500,
+          starting_followers: startingFollowers,
         },
       });
       onCreated(summary);
@@ -203,7 +217,7 @@ export function StoryBuilderScreen({
         )}
 
         {/* Story Title & Description Card */}
-        <section className="rounded-2xl border border-[#262626] bg-[#181B22] p-4 space-y-3">
+        <section className="space-y-3 rounded-2xl border border-[#262626] bg-[#181B22] p-4">
           <div>
             <label className="mb-1 block text-xs font-medium text-[#8A8F98]">Story title</label>
             <input
@@ -246,6 +260,33 @@ export function StoryBuilderScreen({
               ))}
             </select>
           </div>
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="flex rounded-full border border-[#262626] bg-[#101010] p-0.5">
+              {DIFFICULTIES.map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setDifficulty(d)}
+                  className={`rounded-full px-3 py-1 text-[11px] font-medium ${
+                    difficulty === d ? "bg-[#2F80ED] text-white" : "text-[#8A8F98]"
+                  }`}
+                >
+                  {d}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setAutoBeats((v) => !v)}
+              className={`rounded-full border px-3 py-1 text-[11px] font-medium ${
+                autoBeats
+                  ? "border-[#2F80ED]/60 bg-[#2F80ED]/15 text-[#60A5FA]"
+                  : "border-[#262626] bg-[#101010] text-[#8A8F98]"
+              }`}
+            >
+              Auto-beats: {autoBeats ? "On" : "Off"}
+            </button>
+          </div>
         </section>
 
         {/* Characters Section */}
@@ -267,10 +308,7 @@ export function StoryBuilderScreen({
             const genderLabel =
               c.gender_type === "Custom" ? c.customGender || "Custom" : c.gender_type;
             return (
-              <div
-                key={idx}
-                className="rounded-2xl border border-[#262626] bg-[#181B22] p-3.5"
-              >
+              <div key={idx} className="rounded-2xl border border-[#262626] bg-[#181B22] p-3.5">
                 <div
                   className="flex cursor-pointer items-center justify-between"
                   onClick={() => setExpandedIdx(open ? -1 : idx)}
@@ -329,7 +367,6 @@ export function StoryBuilderScreen({
                       </div>
                     </div>
 
-                    {/* Male / Female / Non-binary / Custom segmented pill */}
                     <div>
                       <label className="mb-1 block text-[11px] text-[#8A8F98]">Gender / Type</label>
                       <div className="flex rounded-full border border-[#262626] bg-[#101010] p-1">
@@ -339,9 +376,7 @@ export function StoryBuilderScreen({
                             type="button"
                             onClick={() => updateNpc(idx, { gender_type: g })}
                             className={`flex-1 rounded-full py-1.5 text-[11px] font-medium transition ${
-                              c.gender_type === g
-                                ? "bg-[#2F80ED] text-white"
-                                : "text-[#8A8F98]"
+                              c.gender_type === g ? "bg-[#2F80ED] text-white" : "text-[#8A8F98]"
                             }`}
                           >
                             {g}
@@ -378,6 +413,18 @@ export function StoryBuilderScreen({
                       />
                     </div>
 
+                    <div>
+                      <label className="mb-1 block text-[11px] text-[#8A8F98]">
+                        Private secret (optional · Layer 1 pinned)
+                      </label>
+                      <input
+                        value={c.secret_fact ?? ""}
+                        onChange={(e) => updateNpc(idx, { secret_fact: e.target.value })}
+                        placeholder="Only this NPC knows this initially..."
+                        className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none focus:border-[#2F80ED]"
+                      />
+                    </div>
+
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
                         <label className="mb-1 block text-[11px] text-[#8A8F98]">Starting bond</label>
@@ -387,7 +434,9 @@ export function StoryBuilderScreen({
                           className="w-full rounded-xl border border-[#262626] bg-[#101010] px-2.5 py-2 text-xs text-[#F3F5F7] outline-none"
                         >
                           {RELATIONS.map((r) => (
-                            <option key={r} value={r}>{r}</option>
+                            <option key={r} value={r}>
+                              {r}
+                            </option>
                           ))}
                         </select>
                       </div>
@@ -399,7 +448,9 @@ export function StoryBuilderScreen({
                           className="w-full rounded-xl border border-[#262626] bg-[#101010] px-2.5 py-2 text-xs text-[#F3F5F7] outline-none"
                         >
                           {ROUTINES.map((r) => (
-                            <option key={r} value={r}>{r}</option>
+                            <option key={r} value={r}>
+                              {r}
+                            </option>
                           ))}
                         </select>
                       </div>
@@ -412,7 +463,7 @@ export function StoryBuilderScreen({
         </section>
 
         {/* Your Character / Blank Slate Card */}
-        <section className="rounded-2xl border border-[#262626] bg-[#181B22] p-4 space-y-3">
+        <section className="space-y-3 rounded-2xl border border-[#262626] bg-[#181B22] p-4">
           <h2 className="text-[16px] font-bold text-[#F3F5F7]">Your Character</h2>
           <div className="flex rounded-full border border-[#262626] bg-[#101010] p-1">
             <button
@@ -506,6 +557,26 @@ export function StoryBuilderScreen({
                   placeholder="New transfer, rumored trouble..."
                   className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-sm text-[#F3F5F7] outline-none focus:border-[#2F80ED]"
                 />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-[#8A8F98]">Starting followers</label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {FOLLOWER_PRESETS.map((fp) => (
+                    <button
+                      key={fp.value}
+                      type="button"
+                      onClick={() => setStartingFollowers(fp.value)}
+                      className={`rounded-full py-1.5 text-[11px] font-medium ${
+                        startingFollowers === fp.value
+                          ? "bg-[#2F80ED] text-white"
+                          : "border border-[#262626] bg-[#101010] text-[#9CA3AF]"
+                      }`}
+                    >
+                      {fp.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           )}

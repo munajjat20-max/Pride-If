@@ -238,6 +238,7 @@ pub struct BeatView {
     pub objective_text: String,
     pub progress_pct: i64,
     pub status: String,
+    pub cinematic_prompt: Option<String>,
     pub alt_paths: Vec<BeatPathView>,
 }
 
@@ -347,6 +348,23 @@ pub struct ModelStatus {
     pub dot_color: String, // "green" | "amber" | "purple"
     pub detail: String,
     pub embedded_feature_enabled: bool,
+    pub image_feature_enabled: bool,
+    pub resident_engine: String,
+    pub last_source: String,
+    pub last_latency_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub models_dir: String,
+    pub gguf_exists: bool,
+    pub sd_exists: bool,
+    pub sd_lora_exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredModelFile {
+    pub name: String,
+    pub path: String,
+    pub kind: String, // "gguf" | "sd_model" | "lora"
+    pub size_mb: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,6 +381,23 @@ pub struct DmSendResult {
     pub npc_reply: Option<DmMessageView>,
     pub clock: ClockState,
     pub npc_status_note: Option<String>,
+    pub engine_source: String,
+    pub beat_advanced_to: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostActionResult {
+    pub post: PostView,
+    pub engine_source: String,
+    pub beat_advanced_to: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplyActionResult {
+    pub player_reply: PostReplyView,
+    pub npc_followup: Option<PostReplyView>,
+    pub engine_source: String,
+    pub beat_advanced_to: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,4 +407,15 @@ pub struct TimeAdvanceResult {
     pub fired_events: Vec<String>,
     pub consolidated_reflections: i64,
     pub new_posts_generated: i64,
+    pub engine_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageEngineStatus {
+    pub enabled: bool,
+    pub sd_model_path: String,
+    pub sd_model_exists: bool,
+    pub sd_lora_path: String,
+    pub sd_lora_exists: bool,
+    pub note: String,
 }

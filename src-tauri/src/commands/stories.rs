@@ -1,17 +1,16 @@
 use std::fs;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use tauri::State;
 use uuid::Uuid;
 
+use crate::ai::engine::{generate_story_beats, GeneratedBeat};
 use crate::db::memory::{insert_memory, record_raw_event, NewMemory};
 use crate::db::open_story_db;
 use crate::db::sanitize::{clean_handle, slugify_handle};
 use crate::error::{AppError, AppResult};
-use crate::models::{
-    CharacterDraft, CreateStoryPayload, PlayerDraft, StorySummary,
-};
+use crate::models::{CharacterDraft, CreateStoryPayload, PlayerDraft, StorySummary};
 use crate::sim::clock::{compute_clock, current_clock, real_unix_now, roll_weather};
 use crate::sim::director::seed_opening_posts;
 use crate::sim::schedules::seed_routine_for_character;
@@ -101,6 +100,7 @@ pub fn initialize_story_db(
     db_path: &Path,
     story_id: &str,
     payload: &CreateStoryPayload,
+    custom_beats: Option<&[GeneratedBeat]>,
 ) -> AppResult<Connection> {
     if payload.title.trim().is_empty() {
         return Err(AppError::Validation("Story title is required.".into()));
@@ -175,7 +175,11 @@ pub fn initialize_story_db(
             player_gender,
             if payload.player.is_blank_slate { "" } else { payload.player.description.trim() },
             if payload.player.is_blank_slate { "" } else { payload.player.behavior.trim() },
-            if payload.player.is_blank_slate { Some("Unknown newcomer — play to shape how everyone views you.") } else { None },
+            if payload.player.is_blank_slate {
+                Some("Unknown newcomer — play to shape how everyone views you.")
+            } else {
+                None
+            },
             payload.player.starting_followers.max(50),
         ],
     )?;
@@ -246,7 +250,6 @@ pub fn initialize_story_db(
             params![player_id, cid, aff, trust, tension, rel_label, romance],
         )?;
 
-        // Layer 1 pinned core memory for this NPC
         let core_mem = format!(
             "{} ({}) — {}. Behavior: {}.",
             c.name.trim(),
@@ -272,6 +275,27 @@ pub fn initialize_story_db(
                 memory_text: &core_mem,
             },
         )?;
+
+        if let Some(secret) = c.secret_fact.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            insert_memory(
+                &conn,
+                NewMemory {
+                    owner_char_id: &cid,
+                    subject_char_id: Some(&cid),
+                    clock: &clock,
+                    location: Some("Private Secret"),
+                    memory_kind: "pinned",
+                    visibility: "private_pair",
+                    confidence: 1.0,
+                    importance: 9,
+                    emotional_salience: 0.75,
+                    is_pinned: true,
+                    source_event_id: None,
+                    source_type: "event",
+                    memory_text: &format!("Secret: {}", secret),
+                },
+            )?;
+        }
 
         if !payload.player.is_blank_slate && !payload.player.description.trim().is_empty() {
             insert_memory(
@@ -304,54 +328,65 @@ pub fn initialize_story_db(
         }
     }
 
-    // Seed 3 story beats & alternate path
     let npc_ref = first_npc_name.unwrap_or_else(|| "your rival".to_string());
-    let beats_data = [
-        (
-            1i64,
-            "First Bell",
-            format!("Everyone at {} is watching your opening move before the first schedule block wraps up.", payload.title.trim()),
-            format!("Build rapport or spark tension with {} in DMs or on the timeline.", npc_ref),
-            "active",
-            Some(format!("Side with {} before the rumor hits", npc_ref)),
-        ),
-        (
-            2i64,
-            "Whispers on the Feed",
-            "Screenshots and rumors start circulating. Private alliances get tested in public threads.".to_string(),
-            "Decide whether to keep things quiet or call someone out publicly.".to_string(),
-            "locked",
-            Some("Leak a private truth to flip the feed".to_string()),
-        ),
-        (
-            3i64,
-            "After Hours",
-            "The story reaches its turning point once night settles and everyone shows where they really stand.".to_string(),
-            "Lock in your standing and resolve the main conflict.".to_string(),
-            "locked",
-            None,
-        ),
+    let fallback_beats = vec![
+        GeneratedBeat {
+            title: "First Bell".to_string(),
+            blurb: format!(
+                "Everyone at {} is watching your opening move before the first schedule block wraps up.",
+                payload.title.trim()
+            ),
+            objective_text: format!("Build rapport or spark tension with {} in DMs or on the timeline.", npc_ref),
+            alt_path_label: Some(format!("Side with {} before the rumor hits", npc_ref)),
+            cinematic_prompt: format!("cinematic {} opening scene, {}, dramatic lighting, no text", payload.genre.to_lowercase(), payload.title.trim()),
+        },
+        GeneratedBeat {
+            title: "Whispers on the Feed".to_string(),
+            blurb: "Screenshots and rumors start circulating. Private alliances get tested in public threads.".to_string(),
+            objective_text: "Decide whether to keep things quiet or call someone out publicly.".to_string(),
+            alt_path_label: Some("Leak a private truth to flip the feed".to_string()),
+            cinematic_prompt: format!("moody {} evening scene, glowing phone screen light, tension, no text", payload.genre.to_lowercase()),
+        },
+        GeneratedBeat {
+            title: "After Hours".to_string(),
+            blurb: "The story reaches its turning point once night settles and everyone shows where they really stand.".to_string(),
+            objective_text: "Lock in your standing and resolve the main conflict.".to_string(),
+            alt_path_label: None,
+            cinematic_prompt: format!("dramatic late night {} climax scene, streetlights in rain, no text", payload.genre.to_lowercase()),
+        },
     ];
+    let beats_to_seed = custom_beats.unwrap_or(&fallback_beats);
 
-    for (id, title, blurb, obj, status, alt_label) in beats_data {
+    for (i, b) in beats_to_seed.iter().enumerate() {
+        let id = (i + 1) as i64;
+        let status = if id == 1 { "active" } else { "locked" };
+        let pct = if id == 1 { 15 } else { 0 };
         conn.execute(
-            "INSERT INTO beats (id, title, blurb, objective_text, progress_pct, status, unlocked_at_min)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![id, title, blurb, obj, if id == 1 { 15 } else { 0 }, status, if id == 1 { Some(0i64) } else { None::<i64> }],
+            "INSERT INTO beats (id, title, blurb, objective_text, progress_pct, status, cinematic_prompt, unlocked_at_min)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                id,
+                b.title,
+                b.blurb,
+                b.objective_text,
+                pct,
+                status,
+                b.cinematic_prompt,
+                if id == 1 { Some(0i64) } else { None::<i64> }
+            ],
         )?;
-        if let Some(lbl) = alt_label {
-            conn.execute(
-                "INSERT INTO beat_paths (beat_id, label, condition_hint, target_beat_id, is_taken)
-                 VALUES (?1,?2,'Build tension above 50 or trigger a late-night event',?3,0)",
-                params![id, lbl, id + 1],
-            )?;
+        if let Some(lbl) = &b.alt_path_label {
+            if !lbl.trim().is_empty() {
+                conn.execute(
+                    "INSERT INTO beat_paths (beat_id, label, condition_hint, target_beat_id, is_taken)
+                     VALUES (?1,?2,'Build tension above 50 or trigger a late-night event',?3,0)",
+                    params![id, lbl, id + 1],
+                )?;
+            }
         }
     }
 
-    // Seed first scheduled event
-    let participants = serde_json::to_string(
-        &first_npc_id.iter().cloned().collect::<Vec<_>>(),
-    )?;
+    let participants = serde_json::to_string(&first_npc_id.iter().cloned().collect::<Vec<_>>())?;
     conn.execute(
         "INSERT INTO scheduled_events (title, description, location, trigger_at_min, participants_json, is_fired)
          VALUES (?1,?2,'Main Courtyard',510,?3,0)",
@@ -418,11 +453,40 @@ pub fn create_story(
     state: State<'_, AppState>,
     payload: CreateStoryPayload,
 ) -> AppResult<StorySummary> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("State lock poisoned".into()))?
+        .clone();
+
+    // Generate beats OUTSIDE any DB Mutex if auto_beats is enabled
+    let generated_beats = if payload.auto_beats {
+        let cast: Vec<String> = payload
+            .characters
+            .iter()
+            .filter(|c| !c.name.trim().is_empty())
+            .map(|c| c.name.trim().to_string())
+            .collect();
+        Some(generate_story_beats(
+            &settings,
+            payload.title.trim(),
+            payload.description.trim(),
+            payload.genre.trim(),
+            &cast,
+        ))
+    } else {
+        None
+    };
+
     let story_id = Uuid::new_v4().to_string();
     let db_path = state.story_db_path(&story_id);
-    let conn = initialize_story_db(&db_path, &story_id, &payload)?;
+    let _ = fs::create_dir_all(state.story_assets_dir(&story_id));
+    let conn = initialize_story_db(&db_path, &story_id, &payload, generated_beats.as_deref())?;
     let summary = read_story_summary(&conn, &story_id)?;
-    let mut guard = state.active.lock().map_err(|_| AppError::Engine("State lock poisoned".into()))?;
+    let mut guard = state
+        .active
+        .lock()
+        .map_err(|_| AppError::Engine("State lock poisoned".into()))?;
     *guard = Some(ActiveStory {
         story_id,
         db_path,
@@ -440,7 +504,10 @@ pub fn load_story(state: State<'_, AppState>, story_id: String) -> AppResult<Sto
     let conn = open_story_db(&db_path)?;
     let _clock = current_clock(&conn)?;
     let summary = read_story_summary(&conn, &story_id)?;
-    let mut guard = state.active.lock().map_err(|_| AppError::Engine("State lock poisoned".into()))?;
+    let mut guard = state
+        .active
+        .lock()
+        .map_err(|_| AppError::Engine("State lock poisoned".into()))?;
     *guard = Some(ActiveStory {
         story_id,
         db_path,
@@ -452,7 +519,10 @@ pub fn load_story(state: State<'_, AppState>, story_id: String) -> AppResult<Sto
 #[tauri::command]
 pub fn delete_story(state: State<'_, AppState>, story_id: String) -> AppResult<()> {
     {
-        let mut guard = state.active.lock().map_err(|_| AppError::Engine("State lock poisoned".into()))?;
+        let mut guard = state
+            .active
+            .lock()
+            .map_err(|_| AppError::Engine("State lock poisoned".into()))?;
         if guard.as_ref().map(|a| a.story_id.as_str()) == Some(story_id.as_str()) {
             *guard = None;
         }
@@ -476,7 +546,7 @@ pub fn seed_starter_pack(
             genre: "Dark Fantasy".into(),
             start_iso: "2026-10-12T18:15:00".into(),
             difficulty: "Standard".into(),
-            auto_beats: true,
+            auto_beats: false,
             characters: vec![
                 CharacterDraft {
                     name: "Rowan Vale".into(),
@@ -525,7 +595,7 @@ pub fn seed_starter_pack(
             genre: "School".into(),
             start_iso: "2026-09-07T07:30:00".into(),
             difficulty: "Standard".into(),
-            auto_beats: true,
+            auto_beats: false,
             characters: vec![
                 CharacterDraft {
                     name: "Lia Zhang".into(),
@@ -581,20 +651,17 @@ pub fn seed_starter_pack(
     };
     let story_id = Uuid::new_v4().to_string();
     let db_path = state.story_db_path(&story_id);
-    let conn = initialize_story_db(&db_path, &story_id, &payload)?;
+    let _ = fs::create_dir_all(state.story_assets_dir(&story_id));
+    let conn = initialize_story_db(&db_path, &story_id, &payload, None)?;
     let summary = read_story_summary(&conn, &story_id)?;
-    let mut guard = state.active.lock().map_err(|_| AppError::Engine("State lock poisoned".into()))?;
+    let mut guard = state
+        .active
+        .lock()
+        .map_err(|_| AppError::Engine("State lock poisoned".into()))?;
     *guard = Some(ActiveStory {
         story_id,
         db_path,
         conn,
     });
     Ok(summary)
-}
-
-#[allow(dead_code)]
-fn _keep_optional_ext(c: &Connection) -> AppResult<Option<String>> {
-    c.query_row("SELECT id FROM story_meta LIMIT 1", [], |r| r.get(0))
-        .optional()
-        .map_err(AppError::from)
 }

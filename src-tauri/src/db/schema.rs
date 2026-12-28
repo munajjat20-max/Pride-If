@@ -189,6 +189,7 @@ CREATE TABLE IF NOT EXISTS beats (
     objective_text          TEXT NOT NULL,
     progress_pct            INTEGER NOT NULL DEFAULT 0,
     status                  TEXT NOT NULL DEFAULT 'locked',
+    cinematic_prompt        TEXT,
     unlocked_at_min         INTEGER
 );
 
@@ -239,6 +240,15 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     game_time_label         TEXT NOT NULL,
     snapshot_path           TEXT NOT NULL,
     is_auto                 INTEGER NOT NULL DEFAULT 1,
+    created_at_real         INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assets (
+    id                      TEXT PRIMARY KEY,
+    kind                    TEXT NOT NULL,
+    file_path               TEXT NOT NULL,
+    prompt_used             TEXT NOT NULL,
+    seed                    INTEGER NOT NULL DEFAULT 0,
     created_at_real         INTEGER NOT NULL
 );
 

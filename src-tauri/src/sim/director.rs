@@ -250,3 +250,16 @@ pub fn seed_opening_posts(conn: &Connection, clock: &ClockState, player_id: &str
     let _ = retrieve_scored_memories;
     Ok(())
 }
+
+
+pub fn get_recent_post_openers(conn: &Connection, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT content FROM posts ORDER BY id DESC LIMIT ?1") {
+        if let Ok(rows) = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0)) {
+            for r in rows.flatten() {
+                out.push(r.chars().take(48).collect());
+            }
+        }
+    }
+    out
+}

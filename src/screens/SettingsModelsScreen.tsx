@@ -1,7 +1,26 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, Cpu, Download, Trash2 } from "lucide-react";
-import { api } from "../api";
-import type { EngineSettings, ModelStatus, StorySummary } from "../types";
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Cpu,
+  Download,
+  Eye,
+  EyeOff,
+  FolderSearch,
+  RefreshCw,
+  Trash2,
+  XCircle,
+} from "lucide-react";
+import { api, formatEngineLabel } from "../api";
+import type { DiscoveredModelFile, EngineSettings, ModelStatus, StorySummary } from "../types";
+
+const ENDPOINT_PRESETS = [
+  { label: "Termux :8080", url: "http://127.0.0.1:8080/v1/chat/completions" },
+  { label: "LM Studio :1234", url: "http://127.0.0.1:1234/v1/chat/completions" },
+  { label: "Ollama :11434", url: "http://127.0.0.1:11434/v1/chat/completions" },
+];
+
+const CTX_OPTIONS = [1024, 2048, 4096, 8192];
 
 export function SettingsModelsScreen({
   activeStory,
@@ -15,21 +34,42 @@ export function SettingsModelsScreen({
   onStoryDeleted: () => Promise<void>;
 }) {
   const [settings, setSettings] = useState<EngineSettings | null>(null);
-  const [testResult, setTestResult] = useState<string | null>(null);
+  const [status, setStatus] = useState<ModelStatus | null>(null);
+  const [httpModels, setHttpModels] = useState<string[]>([]);
+  const [scanned, setScanned] = useState<DiscoveredModelFile[]>([]);
+  const [scanDir, setScanDir] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const load = async () => {
+    const [s, st] = await Promise.all([api.getEngineSettings(), api.getModelStatus()]);
+    setSettings(s);
+    setStatus(st);
+    onStatusChanged(st);
+  };
+
   useEffect(() => {
-    api.getEngineSettings().then(setSettings).catch(() => {});
+    load().catch(() => {});
   }, []);
 
-  if (!settings) return null;
+  if (!settings) {
+    return (
+      <div className="flex h-full items-center justify-center bg-[#101010] text-xs text-[#8A8F98]">
+        Loading settings...
+      </div>
+    );
+  }
 
   const save = async () => {
     setBusy(true);
     try {
       const st = await api.saveEngineSettings(settings);
+      setStatus(st);
       onStatusChanged(st);
-      setTestResult(`Saved — ${st.detail}`);
+      setFeedback(`Saved — ${st.detail}`);
+    } catch (e) {
+      setFeedback(String(e));
     } finally {
       setBusy(false);
     }
@@ -37,15 +77,69 @@ export function SettingsModelsScreen({
 
   const testHttp = async () => {
     setBusy(true);
-    setTestResult("Testing connection...");
+    setFeedback("Testing local HTTP endpoint...");
     try {
-      await api.saveEngineSettings(settings);
+      const st = await api.saveEngineSettings(settings);
+      setStatus(st);
       const msg = await api.testLocalHttp();
-      setTestResult(msg);
+      const refreshed = await api.getModelStatus();
+      setStatus(refreshed);
+      onStatusChanged(refreshed);
+      setFeedback(msg);
     } catch (e) {
-      setTestResult(String(e));
+      setFeedback(String(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const fetchModels = async () => {
+    setBusy(true);
+    setFeedback("Fetching /v1/models...");
+    try {
+      await api.saveEngineSettings(settings);
+      const list = await api.fetchLocalHttpModels();
+      setHttpModels(list);
+      if (list.length > 0) {
+        setFeedback(`Found ${list.length} model(s). Tap one below to select.`);
+      } else {
+        setFeedback("Server responded, but returned an empty model list.");
+      }
+    } catch (e) {
+      setFeedback(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const scanDisk = async () => {
+    setBusy(true);
+    setFeedback("Scanning model directories...");
+    try {
+      const files = await api.scanLocalModels(scanDir.trim() || undefined);
+      setScanned(files);
+      setFeedback(
+        files.length > 0
+          ? `Found ${files.length} model file(s). Tap one to assign its path.`
+          : "No .gguf/.safetensors/.ckpt files found in standard folders."
+      );
+    } catch (e) {
+      setFeedback(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const assignScanned = (f: DiscoveredModelFile) => {
+    if (f.kind === "gguf") {
+      setSettings({ ...settings, gguf_model_path: f.path });
+      setFeedback(`Assigned GGUF path: ${f.name}`);
+    } else if (f.kind === "lora") {
+      setSettings({ ...settings, sd_lora_path: f.path });
+      setFeedback(`Assigned LCM-LoRA path: ${f.name}`);
+    } else {
+      setSettings({ ...settings, sd_model_path: f.path });
+      setFeedback(`Assigned SD checkpoint: ${f.name}`);
     }
   };
 
@@ -62,11 +156,22 @@ export function SettingsModelsScreen({
       a.download = `${(activeStory?.title || "story").replace(/\s+/g, "_")}.statuspack`;
       a.click();
       URL.revokeObjectURL(url);
-      setTestResult("Exported .statuspack archive.");
+      setFeedback("Exported .statuspack archive.");
     } catch (e) {
-      setTestResult(String(e));
+      setFeedback(String(e));
     }
   };
+
+  const ExistsTag = ({ exists }: { exists: boolean }) =>
+    exists ? (
+      <span className="inline-flex items-center gap-1 text-[10px] text-[#22C55E]">
+        <CheckCircle2 className="h-3 w-3" /> Found
+      </span>
+    ) : (
+      <span className="inline-flex items-center gap-1 text-[10px] text-[#8A8F98]">
+        <XCircle className="h-3 w-3" /> Missing
+      </span>
+    );
 
   return (
     <div className="flex h-full flex-col bg-[#101010]">
@@ -81,11 +186,44 @@ export function SettingsModelsScreen({
       </header>
 
       <div className="scroll-area flex-1 space-y-4 px-4 py-4 pb-10">
+        {/* Live Telemetry Card */}
+        {status && (
+          <section className="rounded-2xl border border-[#262626] bg-[#181B22] p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[#F3F5F7]">
+                Active: {status.badge_text}
+              </span>
+              <span className="tabular-nums text-[11px] text-[#9CA3AF]">
+                Last: {formatEngineLabel(status.last_source)}
+                {status.last_latency_ms != null ? ` · ${status.last_latency_ms} ms` : ""}
+              </span>
+            </div>
+            <div className="mt-1.5 flex flex-wrap gap-1.5 text-[10px]">
+              <span className="rounded-full bg-[#222630] px-2 py-0.5 text-[#D1D5DB]">
+                Resident: {status.resident_engine}
+              </span>
+              <span className="rounded-full bg-[#222630] px-2 py-0.5 text-[#D1D5DB]">
+                local-llm: {status.embedded_feature_enabled ? "on" : "off"}
+              </span>
+              <span className="rounded-full bg-[#222630] px-2 py-0.5 text-[#D1D5DB]">
+                local-image: {status.image_feature_enabled ? "on" : "off"}
+              </span>
+            </div>
+            {status.last_error && (
+              <p className="mt-2 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+                Last error: {status.last_error}
+              </p>
+            )}
+          </section>
+        )}
+
+        {/* Engine Mode Switcher */}
         <section className="rounded-2xl border border-[#262626] bg-[#181B22] p-4 space-y-3">
           <div className="flex items-center gap-2">
             <Cpu className="h-5 w-5 text-[#2F80ED]" />
             <h2 className="text-sm font-bold text-[#F3F5F7]">AI Inference Mode</h2>
           </div>
+
           <div className="grid grid-cols-3 gap-1.5 rounded-full border border-[#262626] bg-[#101010] p-1">
             {[
               { id: "offline_sim", label: "Offline Sim" },
@@ -104,24 +242,100 @@ export function SettingsModelsScreen({
             ))}
           </div>
 
+          {/* Local HTTP Section */}
           {settings.mode === "local_http" && (
             <div className="space-y-2.5 pt-1">
               <p className="text-[11px] leading-relaxed text-[#8A8F98]">
-                Connect to Termux <code className="text-[#D1D5DB]">llama-server</code> (e.g.{" "}
-                <code className="text-[#D1D5DB]">http://127.0.0.1:8080/v1/chat/completions</code>) or LM Studio on your LAN serving <code className="text-[#D1D5DB]">Qwen3-1.7B-abliterated</code>.
+                Supports OpenAI-compatible <code className="text-[#D1D5DB]">http://</code> servers (Termux <code className="text-[#D1D5DB]">llama-server</code>, LM Studio, Ollama). Android cleartext HTTP is enabled in the APK manifest.
               </p>
-              <input
-                value={settings.local_http_url}
-                onChange={(e) => setSettings({ ...settings, local_http_url: e.target.value })}
-                placeholder="http://127.0.0.1:8080/v1/chat/completions"
-                className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none"
-              />
-              <input
-                value={settings.local_http_model}
-                onChange={(e) => setSettings({ ...settings, local_http_model: e.target.value })}
-                placeholder="Qwen3-1.7B-abliterated"
-                className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none"
-              />
+
+              <div className="flex flex-wrap gap-1.5">
+                {ENDPOINT_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => setSettings({ ...settings, local_http_url: p.url })}
+                    className={`rounded-full px-3 py-1 text-[11px] font-medium ${
+                      settings.local_http_url === p.url
+                        ? "bg-[#2F80ED]/20 text-[#60A5FA] border border-[#2F80ED]/60"
+                        : "border border-[#262626] bg-[#101010] text-[#9CA3AF]"
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-[#8A8F98]">Endpoint URL</label>
+                <input
+                  value={settings.local_http_url}
+                  onChange={(e) => setSettings({ ...settings, local_http_url: e.target.value })}
+                  placeholder="http://127.0.0.1:8080/v1/chat/completions"
+                  className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none focus:border-[#2F80ED]"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="text-[11px] text-[#8A8F98]">Model name</label>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={fetchModels}
+                    className="flex items-center gap-1 text-[11px] font-medium text-[#2F80ED]"
+                  >
+                    <RefreshCw className="h-3 w-3" /> Fetch Models
+                  </button>
+                </div>
+                <input
+                  value={settings.local_http_model}
+                  onChange={(e) => setSettings({ ...settings, local_http_model: e.target.value })}
+                  placeholder="Qwen3-1.7B-abliterated"
+                  className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none focus:border-[#2F80ED]"
+                />
+                {httpModels.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {httpModels.map((id) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setSettings({ ...settings, local_http_model: id })}
+                        className={`rounded-full px-2.5 py-1 text-[10px] ${
+                          settings.local_http_model === id
+                            ? "bg-[#2F80ED] text-white"
+                            : "border border-[#262626] bg-[#101010] text-[#D1D5DB]"
+                        }`}
+                      >
+                        {id}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-[#8A8F98]">API Key (optional)</label>
+                <div className="flex items-center rounded-xl border border-[#262626] bg-[#101010] pr-2">
+                  <input
+                    type={showApiKey ? "text" : "password"}
+                    value={settings.local_http_api_key}
+                    onChange={(e) =>
+                      setSettings({ ...settings, local_http_api_key: e.target.value })
+                    }
+                    placeholder="Leave blank for local servers"
+                    className="flex-1 bg-transparent px-3 py-2 text-xs text-[#F3F5F7] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowApiKey((v) => !v)}
+                    className="text-[#8A8F98]"
+                  >
+                    {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
               <button
                 disabled={busy}
                 onClick={testHttp}
@@ -132,33 +346,145 @@ export function SettingsModelsScreen({
             </div>
           )}
 
+          {/* Embedded GGUF + SD 1.5 / LCM-LoRA Section */}
           {settings.mode === "embedded_gguf" && (
-            <div className="space-y-2 pt-1 text-xs text-[#9CA3AF]">
-              <p>
-                Default APK builds omit native <code className="text-[#D1D5DB]">llama-cpp-2</code> C++ cross-compilation for reliable CI builds. Enable <code className="text-[#D1D5DB]">--features local-llm</code> when compiling locally with NDK CMake + libclang.
+            <div className="space-y-3 pt-1">
+              <p className="text-[11px] leading-relaxed text-[#9CA3AF]">
+                Store local model paths for <code className="text-[#D1D5DB]">Qwen3-1.7B-abliterated</code> (GGUF), <code className="text-[#D1D5DB]">DreamShaper v8</code>, and <code className="text-[#D1D5DB]">lcm-lora-sdv1-5</code>. Native execution activates when compiled with <code className="text-[#D1D5DB]">--features local-llm</code> / <code className="text-[#D1D5DB]">local-image</code>; until then it falls back cleanly to Offline Sim.
               </p>
-              <input
-                value={settings.gguf_model_path}
-                onChange={(e) => setSettings({ ...settings, gguf_model_path: e.target.value })}
-                placeholder="GGUF path (e.g. /sdcard/status-models/qwen3-1.7b.gguf)"
-                className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none"
-              />
-              <input
-                value={settings.sd_model_path}
-                onChange={(e) => setSettings({ ...settings, sd_model_path: e.target.value })}
-                placeholder="SD 1.5 path (DreamShaper v8 safetensors)"
-                className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none"
-              />
+
+              <div className="flex gap-2">
+                <input
+                  value={scanDir}
+                  onChange={(e) => setScanDir(e.target.value)}
+                  placeholder="Optional custom folder path"
+                  className="flex-1 rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={scanDisk}
+                  className="flex items-center gap-1 rounded-xl border border-[#2F80ED] px-3 py-2 text-xs font-semibold text-[#2F80ED]"
+                >
+                  <FolderSearch className="h-4 w-4" /> Scan
+                </button>
+              </div>
+
+              {scanned.length > 0 && (
+                <div className="max-h-36 divide-y divide-[#262626] overflow-y-auto rounded-xl border border-[#262626] bg-[#101010]">
+                  {scanned.map((f) => (
+                    <button
+                      key={f.path}
+                      type="button"
+                      onClick={() => assignScanned(f)}
+                      className="flex w-full items-center justify-between px-3 py-2 text-left text-[11px]"
+                    >
+                      <span className="truncate pr-2 text-[#F3F5F7]">{f.name}</span>
+                      <span className="shrink-0 tabular-nums text-[#8A8F98]">
+                        {f.kind} · {f.size_mb} MB
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="text-[11px] text-[#8A8F98]">Chat GGUF path</label>
+                  <ExistsTag exists={status?.gguf_exists ?? false} />
+                </div>
+                <input
+                  value={settings.gguf_model_path}
+                  onChange={(e) => setSettings({ ...settings, gguf_model_path: e.target.value })}
+                  placeholder="/sdcard/status-models/Qwen3-1.7B-abliterated.Q4_K_M.gguf"
+                  className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none focus:border-[#2F80ED]"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="text-[11px] text-[#8A8F98]">SD 1.5 checkpoint path</label>
+                  <ExistsTag exists={status?.sd_exists ?? false} />
+                </div>
+                <input
+                  value={settings.sd_model_path}
+                  onChange={(e) => setSettings({ ...settings, sd_model_path: e.target.value })}
+                  placeholder="/sdcard/status-models/dreamshaper_8.safetensors"
+                  className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none focus:border-[#2F80ED]"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="text-[11px] text-[#8A8F98]">LCM-LoRA path (fast 4–6 steps)</label>
+                  <ExistsTag exists={status?.sd_lora_exists ?? false} />
+                </div>
+                <input
+                  value={settings.sd_lora_path}
+                  onChange={(e) => setSettings({ ...settings, sd_lora_path: e.target.value })}
+                  placeholder="/sdcard/status-models/lcm-lora-sdv1-5.safetensors"
+                  className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none focus:border-[#2F80ED]"
+                />
+              </div>
+
+              {status?.models_dir && (
+                <p className="break-all rounded-lg bg-[#101010] px-2.5 py-1.5 text-[10px] text-[#8A8F98]">
+                  App models folder: {status.models_dir}
+                </p>
+              )}
             </div>
           )}
+
+          {/* Shared Sampling Controls (n_ctx + temperature) */}
+          <div className="space-y-3 border-t border-[#262626] pt-3">
+            <div>
+              <div className="mb-1 flex items-center justify-between text-[11px]">
+                <span className="text-[#8A8F98]">Temperature</span>
+                <span className="tabular-nums font-semibold text-[#F3F5F7]">
+                  {settings.temperature.toFixed(2)}
+                </span>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="1.5"
+                step="0.05"
+                value={settings.temperature}
+                onChange={(e) =>
+                  setSettings({ ...settings, temperature: parseFloat(e.target.value) })
+                }
+                className="w-full accent-[#2F80ED]"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-[#8A8F98]">Context window (n_ctx)</label>
+              <div className="grid grid-cols-4 gap-1.5">
+                {CTX_OPTIONS.map((ctx) => (
+                  <button
+                    key={ctx}
+                    type="button"
+                    onClick={() => setSettings({ ...settings, n_ctx: ctx })}
+                    className={`rounded-full py-1.5 tabular-nums text-[11px] font-semibold ${
+                      settings.n_ctx === ctx
+                        ? "bg-[#2F80ED] text-white"
+                        : "border border-[#262626] bg-[#101010] text-[#9CA3AF]"
+                    }`}
+                  >
+                    {ctx}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
 
           <button disabled={busy} onClick={save} className="blue-pill w-full py-2.5 text-sm">
             Save Engine Settings
           </button>
 
-          {testResult && (
+          {feedback && (
             <div className="rounded-xl border border-[#262626] bg-[#101010] p-2.5 text-xs text-[#D1D5DB]">
-              {testResult}
+              {feedback}
             </div>
           )}
         </section>

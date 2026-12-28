@@ -1,6 +1,6 @@
 [package]
 name = "status-local"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Offline-first Status-style narrative simulator built with Rust + Tauri v2"
 license = "MIT"
@@ -25,12 +25,16 @@ ureq = { version = "2", default-features = false, features = ["json"] }
 base64 = "0.22"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 
-# Optional embedded GGUF support (enable when building locally with NDK CMake + libclang):
+# Optional embedded GGUF / llama.cpp support.
+# To enable locally on Windows or Android NDK (requires CMake + libclang):
+# 1. Uncomment llama-cpp-2 below (check latest crates.io patch version)
+# 2. Build with: cargo build --features local-llm
 # llama-cpp-2 = { version = "0.1", optional = true }
 
 [features]
 default = []
 local-llm = []
+local-image = []
 
 [profile.release]
 codegen-units = 1

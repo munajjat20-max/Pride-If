@@ -178,7 +178,7 @@ pub fn load_beats_internal(conn: &Connection) -> AppResult<Vec<BeatView>> {
     let mut beats = Vec::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT id, title, blurb, objective_text, progress_pct, status FROM beats ORDER BY id ASC",
+            "SELECT id, title, blurb, objective_text, progress_pct, status, cinematic_prompt FROM beats ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(BeatView {
@@ -188,6 +188,7 @@ pub fn load_beats_internal(conn: &Connection) -> AppResult<Vec<BeatView>> {
                 objective_text: r.get(3)?,
                 progress_pct: r.get(4)?,
                 status: r.get(5)?,
+                cinematic_prompt: r.get(6)?,
                 alt_paths: Vec::new(),
             })
         })?;

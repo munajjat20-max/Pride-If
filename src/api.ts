@@ -7,16 +7,19 @@ import type {
   CheckpointView,
   ClockState,
   CreateStoryPayload,
+  DiscoveredModelFile,
   DmMessageView,
   DmSendResult,
   DmThreadView,
   EngineSettings,
+  ImageEngineStatus,
   MemoryItemView,
   ModelStatus,
   NotificationView,
-  PostReplyView,
+  PostActionResult,
   PostView,
   ProfileView,
+  ReplyActionResult,
   StorySummary,
   TimeAdvanceResult,
 } from "./types";
@@ -30,9 +33,9 @@ export const api = {
 
   getFeed: (limit = 40) => invoke<PostView[]>("get_feed", { limit }),
   createPost: (content: string, topicTag?: string) =>
-    invoke<PostView>("create_post", { content, topicTag }),
+    invoke<PostActionResult>("create_post", { content, topicTag }),
   replyPost: (postId: number, content: string) =>
-    invoke<PostReplyView>("reply_post", { postId, content }),
+    invoke<ReplyActionResult>("reply_post", { postId, content }),
   toggleLike: (postId: number) => invoke<boolean>("toggle_like", { postId }),
   toggleRepost: (postId: number) => invoke<boolean>("toggle_repost", { postId }),
   toggleBookmark: (postId: number) => invoke<boolean>("toggle_bookmark", { postId }),
@@ -47,7 +50,7 @@ export const api = {
     invoke<NotificationView[]>("list_notifications", { filter }),
   markNotificationsRead: () => invoke<void>("mark_notifications_read"),
   triggerEvent: (customPrompt?: string) =>
-    invoke<PostView>("trigger_event", { customPrompt }),
+    invoke<PostActionResult>("trigger_event", { customPrompt }),
 
   getClock: () => invoke<ClockState>("get_clock"),
   advanceTime: (minutes: number, mode?: string) =>
@@ -87,6 +90,10 @@ export const api = {
     invoke<ModelStatus>("save_engine_settings", { settings }),
   getModelStatus: () => invoke<ModelStatus>("get_model_status"),
   testLocalHttp: () => invoke<string>("test_local_http"),
+  fetchLocalHttpModels: () => invoke<string[]>("fetch_local_http_models"),
+  scanLocalModels: (customDir?: string) =>
+    invoke<DiscoveredModelFile[]>("scan_local_models", { customDir }),
+  getImageEngineStatus: () => invoke<ImageEngineStatus>("get_image_engine_status"),
 };
 
 export function formatCount(n: number): string {
@@ -98,4 +105,19 @@ export function formatCount(n: number): string {
 export function renderTextWithMentions(text: string): Array<{ text: string; mention: boolean }> {
   const parts = text.split(/(@[A-Za-z0-9_]+)/g);
   return parts.map((p) => ({ text: p, mention: p.startsWith("@") && p.length > 1 }));
+}
+
+export function formatEngineLabel(src: string): string {
+  switch (src) {
+    case "local_http":
+      return "HTTP LLM";
+    case "embedded_gguf":
+      return "GGUF";
+    case "http_fallback":
+      return "Fallback → Sim";
+    case "scheduled":
+      return "Scheduled";
+    default:
+      return "Offline Sim";
+  }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bookmark,
   Dices,
@@ -13,7 +13,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { api, formatCount, renderTextWithMentions } from "../api";
+import { api, formatCount, formatEngineLabel, renderTextWithMentions } from "../api";
 import { Avatar, VerifiedBadge } from "../components/Avatar";
 import { CheckpointSheet } from "../components/CheckpointSheet";
 import { TimeControlSheet } from "../components/TimeControlSheet";
@@ -21,11 +21,15 @@ import type { ClockState, PostView, StorySummary } from "../types";
 
 export function FeedScreen({
   story,
+  focusPostId,
+  onFocusHandled,
   onExitHome,
   onStoryUpdated,
   onOpenNpcProfile,
 }: {
   story: StorySummary;
+  focusPostId?: number | null;
+  onFocusHandled?: () => void;
   onExitHome: () => void;
   onStoryUpdated: () => Promise<void>;
   onOpenNpcProfile: (charId: string) => void;
@@ -43,6 +47,7 @@ export function FeedScreen({
   const [replyDraft, setReplyDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const load = async () => {
     const [feed, c, arc] = await Promise.all([
@@ -57,23 +62,38 @@ export function FeedScreen({
 
   useEffect(() => {
     load().catch(() => {});
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
   }, [story.id]);
+
+  useEffect(() => {
+    if (focusPostId && posts.length > 0) {
+      const target = posts.find((p) => p.id === focusPostId);
+      if (target) {
+        setActivePost(target);
+        onFocusHandled?.();
+      }
+    }
+  }, [focusPostId, posts]);
 
   const showToast = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 2600);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
   };
 
   const handlePost = async () => {
     if (!draft.trim()) return;
     setBusy(true);
     try {
-      await api.createPost(draft.trim());
+      const res = await api.createPost(draft.trim());
       setDraft("");
       setShowCompose(false);
       await load();
       await onStoryUpdated();
-      showToast("Posted · +15 min");
+      const beatNote = res.beat_advanced_to ? ` · Beat ${res.beat_advanced_to}!` : "";
+      showToast(`Posted · +15m (${formatEngineLabel(res.engine_source)})${beatNote}`);
     } finally {
       setBusy(false);
     }
@@ -82,12 +102,13 @@ export function FeedScreen({
   const handleEvent = async () => {
     setBusy(true);
     try {
-      await api.triggerEvent(eventDraft.trim() || undefined);
+      const res = await api.triggerEvent(eventDraft.trim() || undefined);
       setEventDraft("");
       setShowEvent(false);
       await load();
       await onStoryUpdated();
-      showToast("Event triggered · +90 min");
+      const beatNote = res.beat_advanced_to ? ` · Beat ${res.beat_advanced_to}!` : "";
+      showToast(`Event · +90m (${formatEngineLabel(res.engine_source)})${beatNote}`);
     } finally {
       setBusy(false);
     }
@@ -97,7 +118,7 @@ export function FeedScreen({
     if (!replyDraft.trim()) return;
     setBusy(true);
     try {
-      await api.replyPost(postId, replyDraft.trim());
+      const res = await api.replyPost(postId, replyDraft.trim());
       setReplyDraft("");
       const updatedFeed = await api.getFeed(40);
       setPosts(updatedFeed);
@@ -105,6 +126,11 @@ export function FeedScreen({
       setActivePost(found);
       await onStoryUpdated();
       setClock(await api.getClock());
+      if (res.beat_advanced_to) {
+        showToast(`Beat ${res.beat_advanced_to} unlocked!`);
+      } else if (res.npc_followup) {
+        showToast(`${res.npc_followup.author_name} replied (${formatEngineLabel(res.engine_source)})`);
+      }
     } finally {
       setBusy(false);
     }
