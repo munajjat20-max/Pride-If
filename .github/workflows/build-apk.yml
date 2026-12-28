@@ -96,7 +96,15 @@ jobs:
       - name: Initialize Tauri Android project
         run: |
           if [ ! -f "src-tauri/gen/android/app/build.gradle.kts" ]; then
+            rm -rf /tmp/llama-bridge
+            if [ -d "src-tauri/gen/android/llama-bridge" ]; then
+              mv src-tauri/gen/android/llama-bridge /tmp/llama-bridge
+            fi
+            rm -rf src-tauri/gen/android
             npx tauri android init --ci --skip-targets-install
+            if [ -d "/tmp/llama-bridge" ]; then
+              mv /tmp/llama-bridge src-tauri/gen/android/llama-bridge
+            fi
           fi
 
       - name: Patch Gradle (NDK r28 + 16 KB page alignment) & Manifest (local HTTP cleartext)
