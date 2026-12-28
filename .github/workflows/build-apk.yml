@@ -171,8 +171,8 @@ jobs:
           print("Patched Gradle + AndroidManifest.xml + network_security_config.xml")
           PY
 
-      - name: Install CMake & Ninja for native llama.cpp JNI bridge
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+      - name: Install CMake, Ninja & Vulkan C++ headers for native llama.cpp JNI bridge
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libvulkan-dev
 
       - name: Cache llama.cpp source & arm64-v8a build
         id: cache-llama
@@ -197,12 +197,16 @@ jobs:
       - name: Build libllama_jni.so (arm64-v8a, 16 KB ELF alignment, KleidiAI + optional Vulkan)
         run: |
           VULKAN_FLAGS=""
+          VK_INC_FLAG=""
           GLSLC_BIN="$NDK_HOME/shader-tools/linux-x86_64/glslc"
-          if [ -x "$GLSLC_BIN" ]; then
-            echo "Enabling GGML_VULKAN using $GLSLC_BIN"
+          if [ -x "$GLSLC_BIN" ] && [ -f "/usr/include/vulkan/vulkan.hpp" ]; then
+            echo "Enabling GGML_VULKAN using $GLSLC_BIN + isolated Vulkan-Hpp headers"
+            mkdir -p build-vk-headers
+            cp -r /usr/include/vulkan build-vk-headers/vulkan
             VULKAN_FLAGS="-DGGML_VULKAN=ON -DVulkan_GLSLC_EXECUTABLE=$GLSLC_BIN"
+            VK_INC_FLAG="-isystem $PWD/build-vk-headers"
           else
-            echo "Host glslc not found in NDK; building CPU KleidiAI only"
+            echo "Host glslc or vulkan.hpp not found; building CPU KleidiAI only"
           fi
           cmake -S src-tauri/gen/android/llama-bridge -B build-llama-arm64 -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
@@ -213,7 +217,7 @@ jobs:
             -DGGML_LTO=ON \
             -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+fp16+i8mm" \
             -DCMAKE_C_FLAGS="-O3 -march=armv8.6-a+dotprod+fp16+i8mm" \
-            -DCMAKE_CXX_FLAGS="-O3 -march=armv8.6-a+dotprod+fp16+i8mm" \
+            -DCMAKE_CXX_FLAGS="-O3 -march=armv8.6-a+dotprod+fp16+i8mm $VK_INC_FLAG" \
             -DCMAKE_BUILD_TYPE=Release \
             -DLLAMA_CPP_DIR="$PWD/vendor/llama.cpp" \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
