@@ -36,6 +36,7 @@ export default function App() {
   const [stories, setStories] = useState<StorySummary[]>([]);
   const [activeStory, setActiveStory] = useState<StorySummary | null>(null);
   const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
+  const [showModelGate, setShowModelGate] = useState(false);
   const [focusPostId, setFocusPostId] = useState<number | null>(null);
   const [screen, setScreen] = useState<Screen>(ROOT_SCREEN);
 
@@ -147,7 +148,16 @@ export default function App() {
     refreshHub();
   }, []);
 
+  const requireLoadedModel = (): boolean => {
+    if (modelStatus && !modelStatus.ai_ready) {
+      setShowModelGate(true);
+      return false;
+    }
+    return true;
+  };
+
   const openStory = async (s: StorySummary, initialTab: StoryTab = "feed") => {
+    if (!requireLoadedModel()) return;
     const loaded = await api.loadStory(s.id);
     setActiveStory(loaded);
     navigate({ kind: "story", tab: initialTab });
@@ -284,7 +294,10 @@ export default function App() {
             stories={stories}
             modelStatus={modelStatus}
             searchMode={hubTab === "search"}
-            onCreateOwn={() => navigate({ kind: "builder" })}
+            onCreateOwn={() => {
+              if (!requireLoadedModel()) return;
+              navigate({ kind: "builder" });
+            }}
             onOpenStory={(s) => openStory(s, "feed")}
             onOpenNotifications={(s) => openStory(s, "notifications")}
             onOpenSettings={openSettings}
@@ -293,6 +306,47 @@ export default function App() {
         )}
       </div>
       <HubBottomNav active={hubTab} onSelect={(tab) => navigate({ kind: "hub", tab })} />
+
+      {showModelGate && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-5 backdrop-blur-sm"
+          onClick={() => setShowModelGate(false)}
+        >
+          <div
+            className="w-full max-w-sm space-y-3.5 rounded-3xl border border-[#2C2F3A] bg-[#16181F] p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="inline-flex rounded-full bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-300">
+              AI Model Required
+            </div>
+            <h2 className="text-base font-bold text-[#F3F5F7]">Load an AI model first</h2>
+            <p className="text-xs leading-relaxed text-[#9CA3AF]">
+              Pick and load at least 1 GGUF model (Spark 4B, Qwen3, Llama 3, or any GGUF) in{" "}
+              <strong className="text-[#F3F5F7]">Models &amp; Settings</strong> before starting or opening a story.
+              You can also load a 2nd Story Model for Dual-AI mode.
+            </p>
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowModelGate(false)}
+                className="flex-1 rounded-full border border-[#26262A] bg-[#101010] py-2.5 text-xs font-semibold text-[#9CA3AF]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowModelGate(false);
+                  openSettings();
+                }}
+                className="blue-pill flex-1 py-2.5 text-xs"
+              >
+                Open Model Settings
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

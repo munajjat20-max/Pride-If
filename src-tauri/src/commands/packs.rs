@@ -106,7 +106,7 @@ pub fn import_statuspack_base64(
 
     let story_id = Uuid::new_v4().to_string();
     let db_path = state.story_db_path(&story_id);
-    let conn = initialize_story_db(&db_path, &story_id, &payload, None)?;
+    let conn = initialize_story_db(&db_path, &story_id, &payload, None, None)?;
     let summary = read_story_summary(&conn, &story_id)?;
     let mut guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
     *guard = Some(ActiveStory {

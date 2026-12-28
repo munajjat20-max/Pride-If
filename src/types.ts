@@ -294,6 +294,10 @@ export interface EngineSettings {
   local_http_model: string;
   local_http_api_key: string;
   gguf_model_path: string;
+  story_gguf_model_path?: string;
+  residency_mode?: string;
+  n_threads?: number;
+  n_gpu_layers?: number;
   sd_model_path: string;
   sd_lora_path: string;
   n_ctx: number;
@@ -313,8 +317,24 @@ export interface ModelStatus {
   last_error?: string | null;
   models_dir: string;
   gguf_exists: boolean;
+  story_gguf_exists?: boolean;
+  chat_loaded?: boolean;
+  story_loaded?: boolean;
+  active_model_count?: number;
+  ai_ready?: boolean;
   sd_exists: boolean;
   sd_lora_exists: boolean;
+}
+
+export interface BenchmarkResult {
+  ttftMs: number;
+  prefillTps: number;
+  decodeTps: number;
+  rssMb: number;
+  loadMs: number;
+  nGpuLayers: number;
+  sampleChars: number;
+  error?: string | null;
 }
 
 export interface DiscoveredModelFile {

@@ -7,7 +7,6 @@ use crate::ai::grammars::{
     SOCIAL_POST_GBNF,
 };
 use crate::ai::local_gguf;
-use crate::ai::qwen_template::build_qwen3_multiturn_prompt;
 use crate::ai::validate::{
     clamp_f64, clamp_i64, extract_json_object, extract_json_value, normalize_mood,
     strip_think_blocks, truncate_chars,
@@ -123,25 +122,60 @@ fn dispatch_llm(
     }
 }
 
+fn dispatch_story_llm(
+    settings: &EngineSettings,
+    system_prompt: &str,
+    user_prompt: &str,
+    _gbnf: &str,
+    max_tokens: u32,
+    temperature_override: Option<f32>,
+) -> (Result<String, String>, String, Option<u64>) {
+    let start = Instant::now();
+    match settings.mode.as_str() {
+        "local_http" if !settings.local_http_url.trim().is_empty() => {
+            let temp = temperature_override.unwrap_or(settings.temperature).clamp(0.0, 2.0);
+            let res = call_local_http(settings, system_prompt, user_prompt, max_tokens, temp);
+            let ms = start.elapsed().as_millis() as u64;
+            (res, "local_http".to_string(), Some(ms))
+        }
+        "embedded_gguf" => {
+            let res = local_gguf::generate_story_with_embedded_gguf(
+                settings,
+                system_prompt,
+                user_prompt,
+                max_tokens,
+                true,
+            );
+            let ms = start.elapsed().as_millis() as u64;
+            (res, "embedded_gguf".to_string(), Some(ms))
+        }
+        _ => (Err("offline_sim selected".to_string()), "offline_sim".to_string(), None),
+    }
+}
+
 pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> DmGenOutput {
     let mult = difficulty_multiplier(input.difficulty);
 
-    if settings.mode == "local_http" || settings.mode == "embedded_gguf" {
+    // Embedded GGUF path: pure, natural texting using the loaded GGUF's own chat template
+    // (works with ANY model: Qwen3, Spark 4B, Llama 3, Gemma, Mistral, etc.) — no meta-commentary!
+    if settings.mode == "embedded_gguf" {
         let asleep_note = if input.was_asleep_breakthrough {
             " You were just woken up late at night."
         } else {
             ""
         };
-        let system_prompt = format!(
-            "You are {} (@{}), {}. Story: {}. Bio: {}. Personality: {}. Relation to @{}: {} (affinity {}, trust {}). Player view: {}. Time: {} ({}, {}).{}\nRelevant memories:\n{}\nRULES: Always respond directly to what @{} JUST said in their latest message. Never repeat your earlier replies word-for-word. Stay in character as a natural 1-3 sentence text message (no asterisks). Respond ONLY as JSON with keys: reply, affinity_delta (-15..15), trust_delta (-15..15), tension_delta (-15..15), aura_delta (-5..5), humor_delta (-5..5), mood (neutral|happy|flirty|annoyed|angry|nervous|sad|smug|sleepy), importance (1..10), new_memory (1 concise 3rd-person sentence).",
-            input.npc_name, input.npc_handle, input.npc_gender, input.story_title, input.npc_desc, input.npc_behavior,
-            input.player_handle, input.relation_label, input.affinity, input.trust, input.player_view,
-            input.clock.display_label, input.clock.slot_name, input.clock.weather, asleep_note,
-            input.memories_block, input.player_handle
+        let chat_system = format!(
+            "You are {} (@{}), {}. Story: {}. Bio: {}. Vibe: {}. You are texting @{} ({}). Time: {}.{}\nMemories:\n{}\nReply ONLY as {} in 1-2 short, natural text messages directly answering what @{} just said. Never explain your reply, never quote the user's message back with dashes, no narration, no asterisks, no JSON.",
+            input.npc_name, input.npc_handle, input.npc_gender, input.story_title,
+            input.npc_desc, input.npc_behavior, input.player_handle, input.relation_label,
+            input.clock.display_label, asleep_note, input.memories_block,
+            input.npc_name, input.player_handle
         );
 
-        // Parse recent thread into true alternating (is_assistant, content) turns
         let npc_prefix = format!("{}: ", input.npc_name);
+        let mut roles: Vec<String> = vec!["system".to_string()];
+        let mut contents: Vec<String> = vec![chat_system];
+
         let mut turns: Vec<(bool, String)> = Vec::new();
         for line in input.recent_history.lines() {
             let trimmed = line.trim();
@@ -154,24 +188,98 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
                 turns.push((false, rest.trim().to_string()));
             }
         }
-        // Drop trailing copy of the player's latest message so it isn't duplicated
         if let Some((false, last_msg)) = turns.last() {
             if last_msg.trim() == input.player_message.trim() {
                 turns.pop();
             }
         }
+        for (is_ass, txt) in turns {
+            roles.push(if is_ass { "assistant".into() } else { "user".into() });
+            contents.push(txt);
+        }
+        roles.push("user".to_string());
+        contents.push(input.player_message.trim().to_string());
 
+        let start = Instant::now();
+        let res = local_gguf::generate_chat_with_embedded_gguf(
+            settings,
+            &roles,
+            &contents,
+            160,
+            false,
+            false,
+        );
+        let latency = Some(start.elapsed().as_millis() as u64);
+        if let Ok(raw) = res {
+            let mut cleaned = strip_think_blocks(&raw)
+                .trim_matches(|c: char| c == '`' || c == '"' || c.is_whitespace())
+                .to_string();
+            // If model still returned JSON with a "reply" field, unwrap it gracefully
+            if let Some(obj) = extract_json_object(&cleaned) {
+                if let Some(r) = obj.get("reply").and_then(|v| v.as_str()) {
+                    cleaned = r.trim().to_string();
+                }
+            }
+            if !cleaned.is_empty() {
+                // Rust deterministically computes relationship & stat deltas (authoritative game state)
+                let lower = input.player_message.to_ascii_lowercase();
+                let (aff, trust, tension, mood) = if lower.contains("sorry") || lower.contains("thanks") || lower.contains("appreciate") {
+                    (3, 2, -2, "happy")
+                } else if lower.contains("hate") || lower.contains("shut up") || lower.contains("annoying") || lower.contains("leave") {
+                    (-4, -3, 5, "annoyed")
+                } else if lower.contains("?") {
+                    (1, 1, 0, "neutral")
+                } else {
+                    (2, 1, 0, "neutral")
+                };
+                return DmGenOutput {
+                    reply: truncate_chars(&cleaned, 440),
+                    affinity_delta: (aff as f64 * mult).round() as i64,
+                    trust_delta: (trust as f64 * mult).round() as i64,
+                    tension_delta: tension,
+                    aura_delta: 0.25,
+                    humor_delta: 0.15,
+                    mood: mood.to_string(),
+                    importance: 4,
+                    new_memory: format!(
+                        "{} texted with @{} about \"{}\".",
+                        input.npc_name,
+                        input.player_handle,
+                        truncate_chars(input.player_message, 60)
+                    ),
+                    meta: GenMeta {
+                        source: "embedded_gguf".to_string(),
+                        latency_ms: latency,
+                        error: None,
+                    },
+                };
+            }
+        }
+    }
+
+    if settings.mode == "local_http" {
+        let asleep_note = if input.was_asleep_breakthrough {
+            " You were just woken up late at night."
+        } else {
+            ""
+        };
+        let system_prompt = format!(
+            "You are {} (@{}), {}. Story: {}. Bio: {}. Personality: {}. Relation to @{}: {} (affinity {}, trust {}). Player view: {}. Time: {} ({}, {}).{}\nRelevant memories:\n{}\nRULES: Always respond directly to what @{} JUST said in their latest message. Never repeat your earlier replies word-for-word. Stay in character as a natural 1-3 sentence text message (no asterisks). Respond ONLY as JSON with keys: reply, affinity_delta (-15..15), trust_delta (-15..15), tension_delta (-15..15), aura_delta (-5..5), humor_delta (-5..5), mood (neutral|happy|flirty|annoyed|angry|nervous|sad|smug|sleepy), importance (1..10), new_memory (1 concise 3rd-person sentence).",
+            input.npc_name, input.npc_handle, input.npc_gender, input.story_title, input.npc_desc, input.npc_behavior,
+            input.player_handle, input.relation_label, input.affinity, input.trust, input.player_view,
+            input.clock.display_label, input.clock.slot_name, input.clock.weather, asleep_note,
+            input.memories_block, input.player_handle
+        );
         let user_prompt = format!(
             "Recent thread:\n{}\nLatest message from @{}: \"\"\"{}\"\"\"",
             input.recent_history, input.player_handle, input.player_message
         );
-        let prebuilt_multiturn = build_qwen3_multiturn_prompt(&system_prompt, &turns, input.player_message);
         let mut last_err = None;
         let mut raw_text_fallback: Option<(String, String, Option<u64>)> = None;
         for attempt in 0..2 {
             let temp_override = if attempt == 1 { Some(0.35) } else { None };
             let (res, source, latency) =
-                if settings.mode == "embedded_gguf" { let start = Instant::now(); let r = local_gguf::generate_with_prebuilt_prompt(settings, &prebuilt_multiturn, 220); (r, "embedded_gguf".to_string(), Some(start.elapsed().as_millis() as u64)) } else { dispatch_llm(settings, &system_prompt, &user_prompt, DM_REPLY_GBNF, 220, temp_override) };
+                dispatch_llm(settings, &system_prompt, &user_prompt, DM_REPLY_GBNF, 220, temp_override);
             match res {
                 Ok(raw) => {
                     if let Some(obj) = extract_json_object(&raw) {
@@ -764,7 +872,7 @@ pub fn generate_cast(
             target
         );
         let (res, attempted, latency) =
-            dispatch_llm(settings, system_prompt, &user_prompt, "root ::= .*", 700, Some(0.85));
+            dispatch_story_llm(settings, system_prompt, &user_prompt, "root ::= .*", 700, Some(0.85));
         if let Ok(ref raw) = res {
             if let Some(Value::Array(arr)) = extract_json_value(raw) {
                 let mut seen_handles = std::collections::HashSet::new();
@@ -1034,7 +1142,7 @@ pub fn generate_ten_day_script(
             story_desc,
             if cast_names.is_empty() { "the cast".to_string() } else { cast_names.join(", ") }
         );
-        let (res, _, _) = dispatch_llm(settings, sys, &usr, "root ::= .*", 520, Some(0.8));
+        let (res, _, _) = dispatch_story_llm(settings, sys, &usr, "root ::= .*", 520, Some(0.8));
         if let Ok(raw) = res {
             if let Some(Value::Array(arr)) = extract_json_value(&raw) {
                 let mut out = Vec::new();
@@ -1135,7 +1243,7 @@ pub fn evaluate_user_event(
             "Story: {} — {}\nCurrent Day: {}\nPlayer proposed event: {} — {}\nUpcoming scripted events:\n{}",
             story_title, story_desc, current_day, event_title, event_desc, upcoming_block
         );
-        let (res, source, _) = dispatch_llm(settings, sys, &usr, "root ::= .*", 320, Some(0.6));
+        let (res, source, _) = dispatch_story_llm(settings, sys, &usr, "root ::= .*", 320, Some(0.6));
         if let Ok(raw) = res {
             if let Some(obj) = extract_json_object(&raw) {
                 let raw_verdict = obj["verdict"].as_str().unwrap_or("accepted").to_ascii_lowercase();

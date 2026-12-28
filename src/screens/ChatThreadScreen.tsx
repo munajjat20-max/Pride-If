@@ -28,6 +28,7 @@ export function ChatThreadScreen({
   const [sending, setSending] = useState(false);
   const [pendingText, setPendingText] = useState<string | null>(null);
   const [lastEngine, setLastEngine] = useState<string | null>(null);
+  const [viewportH, setViewportH] = useState<number | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [showMemory, setShowMemory] = useState(false);
   const [showTime, setShowTime] = useState(false);
@@ -47,6 +48,24 @@ export function ChatThreadScreen({
   useEffect(() => {
     load().catch(() => {});
   }, [threadId, npcId]);
+
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const sync = () => {
+      setViewportH(Math.round(vv.height));
+      // Keep top pinned at 0 so the chat header never pans off-screen when Android keyboard opens
+      window.scrollTo(0, 0);
+      requestAnimationFrame(() => endRef.current?.scrollIntoView({ behavior: "auto" }));
+    };
+    sync();
+    vv.addEventListener("resize", sync);
+    vv.addEventListener("scroll", sync);
+    return () => {
+      vv.removeEventListener("resize", sync);
+      vv.removeEventListener("scroll", sync);
+    };
+  }, []);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -98,7 +117,10 @@ export function ChatThreadScreen({
   let lastDateHeader = "";
 
   return (
-    <div className="flex h-full flex-col bg-[#101010]">
+    <div
+      className="fixed inset-x-0 top-0 flex flex-col overflow-hidden bg-[#101010]"
+      style={{ height: viewportH ? `${viewportH}px` : "100dvh" }}
+    >
       <header
         className="flex shrink-0 items-center justify-between border-b border-[#262626] px-3 pb-2.5"
         style={{ paddingTop: "calc(10px + var(--safe-top))" }}

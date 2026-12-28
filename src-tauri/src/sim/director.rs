@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use crate::db::memory::{insert_memory, retrieve_scored_memories, NewMemory};
 use crate::error::AppResult;
 use crate::models::ClockState;
-use crate::sim::stats::{compute_post_engagement, deterministic_roll};
+use crate::sim::stats::compute_post_engagement;
 
 pub fn offline_generate_post(
     name: &str,
@@ -30,6 +30,10 @@ pub fn offline_generate_post(
                 format!("alarm went off way too early for a {} morning.", clock.weekday.to_lowercase()),
                 format!("{} sky outside looks unreal today. barely awake though.", clock.weather.to_lowercase()),
                 format!("if @{} actually shows up on time today i owe everyone snacks.", player_handle),
+                format!("coffee first, drama second. nobody test me before 9am."),
+                format!("already hearing rumors and it's barely {}.", clock.short_time),
+                format!("new {} energy — let's see who actually keeps their word today.", clock.weekday.to_lowercase()),
+                format!("someone tell @{} the whole group chat is already awake.", player_handle),
             ],
             "Late Night" | "Dead of Night" => vec![
                 format!("why is half the timeline still awake at {}?", clock.short_time),
@@ -47,7 +51,7 @@ pub fn offline_generate_post(
                 format!("lowkey curious what @{} is actually planning next.", player_handle),
             ],
         };
-        let idx = deterministic_roll(seed, 0.0, pool.len() as f64) as usize % pool.len();
+        let idx = (seed.unsigned_abs() as usize) % pool.len();
         let mut chosen = pool[idx].clone();
         if tone_sarcastic && !chosen.contains("?") {
             chosen.push_str(" thrilling.");

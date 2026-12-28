@@ -75,6 +75,11 @@ pub fn run() {
             commands::settings::pick_gguf_model,
             commands::settings::load_embedded_gguf,
             commands::settings::unload_embedded_gguf,
+            commands::settings::pick_story_gguf_model,
+            commands::settings::load_story_gguf,
+            commands::settings::unload_story_gguf,
+            commands::settings::run_model_benchmark,
+            commands::settings::cancel_model_generation,
             commands::settings::get_player_persona,
             commands::settings::save_player_persona,
         ])

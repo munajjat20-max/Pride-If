@@ -101,6 +101,7 @@ pub fn initialize_story_db(
     story_id: &str,
     payload: &CreateStoryPayload,
     custom_beats: Option<&[GeneratedBeat]>,
+    script_events: Option<&[crate::ai::engine::ScriptedEventDraft]>,
 ) -> AppResult<Connection> {
     if payload.title.trim().is_empty() {
         return Err(AppError::Validation("Story title is required.".into()));
@@ -393,15 +394,25 @@ pub fn initialize_story_db(
         .map(|c| c.name.trim().to_string())
         .filter(|n| !n.is_empty())
         .collect();
-    let script_settings = crate::models::EngineSettings::default();
-    let ten_day_script = crate::ai::engine::generate_ten_day_script(
-        &script_settings,
-        payload.title.trim(),
-        payload.description.trim(),
-        payload.genre.trim(),
-        &cast_names,
-    );
-    for ev in ten_day_script {
+    let owned_fallback;
+    let events_slice: &[crate::ai::engine::ScriptedEventDraft] = match script_events {
+        Some(list) if !list.is_empty() => list,
+        _ => {
+            let default_settings = crate::models::EngineSettings {
+                mode: "offline_sim".into(),
+                ..Default::default()
+            };
+            owned_fallback = crate::ai::engine::generate_ten_day_script(
+                &default_settings,
+                payload.title.trim(),
+                payload.description.trim(),
+                payload.genre.trim(),
+                &cast_names,
+            );
+            &owned_fallback
+        }
+    };
+    for ev in events_slice {
         let trigger_min = (ev.day_offset * 1440) + (ev.hour * 60);
         conn.execute(
             "INSERT INTO scheduled_events (title, description, location, trigger_at_min, participants_json, is_fired)
@@ -472,29 +483,44 @@ pub fn create_story(
         .map_err(|_| AppError::Engine("State lock poisoned".into()))?
         .clone();
 
-    // Generate beats OUTSIDE any DB Mutex if auto_beats is enabled
+    let cast_names_for_ai: Vec<String> = payload
+        .characters
+        .iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .map(|c| c.name.trim().to_string())
+        .collect();
+
+    // Generate beats & 10-day scenario script OUTSIDE any DB Mutex using the real loaded AI settings
     let generated_beats = if payload.auto_beats {
-        let cast: Vec<String> = payload
-            .characters
-            .iter()
-            .filter(|c| !c.name.trim().is_empty())
-            .map(|c| c.name.trim().to_string())
-            .collect();
         Some(generate_story_beats(
             &settings,
             payload.title.trim(),
             payload.description.trim(),
             payload.genre.trim(),
-            &cast,
+            &cast_names_for_ai,
         ))
     } else {
         None
     };
 
+    let ten_day_script = crate::ai::engine::generate_ten_day_script(
+        &settings,
+        payload.title.trim(),
+        payload.description.trim(),
+        payload.genre.trim(),
+        &cast_names_for_ai,
+    );
+
     let story_id = Uuid::new_v4().to_string();
     let db_path = state.story_db_path(&story_id);
     let _ = fs::create_dir_all(state.story_assets_dir(&story_id));
-    let conn = initialize_story_db(&db_path, &story_id, &payload, generated_beats.as_deref())?;
+    let conn = initialize_story_db(
+        &db_path,
+        &story_id,
+        &payload,
+        generated_beats.as_deref(),
+        Some(&ten_day_script),
+    )?;
     let summary = read_story_summary(&conn, &story_id)?;
     let mut guard = state
         .active
@@ -665,7 +691,7 @@ pub fn seed_starter_pack(
     let story_id = Uuid::new_v4().to_string();
     let db_path = state.story_db_path(&story_id);
     let _ = fs::create_dir_all(state.story_assets_dir(&story_id));
-    let conn = initialize_story_db(&db_path, &story_id, &payload, None)?;
+    let conn = initialize_story_db(&db_path, &story_id, &payload, None, None)?;
     let summary = read_story_summary(&conn, &story_id)?;
     let mut guard = state
         .active

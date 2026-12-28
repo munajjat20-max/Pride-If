@@ -319,20 +319,40 @@ pub struct EngineSettings {
     pub local_http_model: String,
     pub local_http_api_key: String,
     pub gguf_model_path: String,
+    #[serde(default)]
+    pub story_gguf_model_path: String,
+    #[serde(default = "default_residency_mode")]
+    pub residency_mode: String, // "memory_saving" | "fast_switching"
+    #[serde(default = "default_n_threads")]
+    pub n_threads: u32,
+    #[serde(default)]
+    pub n_gpu_layers: u32,
     pub sd_model_path: String,
     pub sd_lora_path: String,
     pub n_ctx: u32,
     pub temperature: f32,
 }
 
+fn default_residency_mode() -> String {
+    "memory_saving".to_string()
+}
+
+fn default_n_threads() -> u32 {
+    4
+}
+
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
-            mode: "offline_sim".to_string(),
+            mode: "embedded_gguf".to_string(),
             local_http_url: "http://127.0.0.1:8080/v1/chat/completions".to_string(),
             local_http_model: "Qwen3-1.7B-abliterated".to_string(),
             local_http_api_key: String::new(),
             gguf_model_path: String::new(),
+            story_gguf_model_path: String::new(),
+            residency_mode: "memory_saving".to_string(),
+            n_threads: 4,
+            n_gpu_layers: 0,
             sd_model_path: String::new(),
             sd_lora_path: String::new(),
             n_ctx: 4096,
@@ -355,6 +375,16 @@ pub struct ModelStatus {
     pub last_error: Option<String>,
     pub models_dir: String,
     pub gguf_exists: bool,
+    #[serde(default)]
+    pub story_gguf_exists: bool,
+    #[serde(default)]
+    pub chat_loaded: bool,
+    #[serde(default)]
+    pub story_loaded: bool,
+    #[serde(default)]
+    pub active_model_count: u8, // 0, 1, or 2
+    #[serde(default)]
+    pub ai_ready: bool,
     pub sd_exists: bool,
     pub sd_lora_exists: bool,
 }

@@ -1,7 +1,9 @@
 ﻿package com.nazif.statuslocal
 
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.result.ActivityResult
@@ -18,26 +20,77 @@ import java.util.concurrent.Executors
 
 @InvokeArg
 class LoadModelArgs {
+    var slot: Int = 0
     var path: String = ""
     var nCtx: Int = 4096
     var nThreads: Int = 4
+    var nGpuLayers: Int = 0
+}
+
+@InvokeArg
+class UnloadModelArgs {
+    var slot: Int = 0
 }
 
 @InvokeArg
 class GenerateArgs {
+    var slot: Int = 0
     var prompt: String = ""
-    var maxTokens: Int = 256
+    var maxTokens: Int = 220
     var temperature: Float = 0.72f
+    var jsonStop: Boolean = false
+}
+
+@InvokeArg
+class GenerateChatArgs {
+    var slot: Int = 0
+    var roles: Array<String> = emptyArray()
+    var contents: Array<String> = emptyArray()
+    var maxTokens: Int = 180
+    var temperature: Float = 0.72f
+    var jsonStop: Boolean = false
+}
+
+@InvokeArg
+class BenchmarkArgs {
+    var slot: Int = 0
+    var genTokens: Int = 64
 }
 
 @TauriPlugin
 class LocalLlamaPlugin(private val activity: Activity) : Plugin(activity) {
     private val worker = Executors.newSingleThreadExecutor()
 
-    private external fun nativeLoadModel(path: String, nCtx: Int, nThreads: Int): Boolean
-    private external fun nativeUnloadModel()
-    private external fun nativeIsLoaded(): Boolean
-    private external fun nativeGenerate(prompt: String, maxTokens: Int, temperature: Float): String
+    private external fun nativeLoadSlot(
+        slot: Int,
+        path: String,
+        nCtx: Int,
+        nThreads: Int,
+        nGpuLayers: Int
+    ): Boolean
+
+    private external fun nativeUnloadSlot(slot: Int)
+    private external fun nativeIsSlotLoaded(slot: Int): Boolean
+    private external fun nativeGenerateSlot(
+        slot: Int,
+        prompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        jsonStop: Boolean
+    ): String
+
+    private external fun nativeGenerateChatSlot(
+        slot: Int,
+        roles: Array<String>,
+        contents: Array<String>,
+        maxTokens: Int,
+        temperature: Float,
+        jsonStop: Boolean
+    ): String
+
+    private external fun nativeBenchmarkSlot(slot: Int, genTokens: Int): String
+    private external fun nativeLastError(): String
+    private external fun nativeCancel()
 
     companion object {
         private var libLoaded = false
@@ -49,6 +102,25 @@ class LocalLlamaPlugin(private val activity: Activity) : Plugin(activity) {
                 libLoaded = false
             }
         }
+    }
+
+    init {
+        activity.application?.registerComponentCallbacks(object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                if (libLoaded && level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                    worker.execute {
+                        // Release Story slot (1) first under ColorOS memory pressure
+                        nativeUnloadSlot(1)
+                    }
+                }
+            }
+            override fun onConfigurationChanged(newConfig: Configuration) {}
+            override fun onLowMemory() {
+                if (libLoaded) {
+                    worker.execute { nativeUnloadSlot(1) }
+                }
+            }
+        })
     }
 
     @Command
@@ -119,11 +191,17 @@ class LocalLlamaPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         worker.execute {
-            val ok = nativeLoadModel(args.path, args.nCtx, args.nThreads)
-            val res = JSObject()
-            res.put("loaded", ok)
-            res.put("path", args.path)
-            if (ok) invoke.resolve(res) else invoke.reject("nativeLoadModel failed for ${args.path}")
+            val ok = nativeLoadSlot(args.slot, args.path, args.nCtx, args.nThreads, args.nGpuLayers)
+            if (ok) {
+                val res = JSObject()
+                res.put("loaded", true)
+                res.put("slot", args.slot)
+                res.put("path", args.path)
+                invoke.resolve(res)
+            } else {
+                val err = nativeLastError().ifBlank { "nativeLoadSlot failed for ${args.path}" }
+                invoke.reject(err)
+            }
         }
     }
 
@@ -135,7 +213,7 @@ class LocalLlamaPlugin(private val activity: Activity) : Plugin(activity) {
         }
         val args = invoke.parseArgs(GenerateArgs::class.java)
         worker.execute {
-            val text = nativeGenerate(args.prompt, args.maxTokens, args.temperature)
+            val text = nativeGenerateSlot(args.slot, args.prompt, args.maxTokens, args.temperature, args.jsonStop)
             val res = JSObject()
             res.put("text", text)
             invoke.resolve(res)
@@ -143,11 +221,58 @@ class LocalLlamaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
-    fun unloadModel(invoke: Invoke) {
+    fun generateChat(invoke: Invoke) {
+        if (!libLoaded) {
+            invoke.reject("libllama_jni.so not loaded in this APK build")
+            return
+        }
+        val args = invoke.parseArgs(GenerateChatArgs::class.java)
         worker.execute {
-            if (libLoaded) nativeUnloadModel()
+            val text = nativeGenerateChatSlot(
+                args.slot,
+                args.roles,
+                args.contents,
+                args.maxTokens,
+                args.temperature,
+                args.jsonStop
+            )
+            val res = JSObject()
+            res.put("text", text)
+            invoke.resolve(res)
+        }
+    }
+
+    @Command
+    fun benchmark(invoke: Invoke) {
+        if (!libLoaded) {
+            invoke.reject("libllama_jni.so not loaded in this APK build")
+            return
+        }
+        val args = invoke.parseArgs(BenchmarkArgs::class.java)
+        worker.execute {
+            val json = nativeBenchmarkSlot(args.slot, args.genTokens)
+            val res = JSObject()
+            res.put("json", json)
+            invoke.resolve(res)
+        }
+    }
+
+    @Command
+    fun cancelGeneration(invoke: Invoke) {
+        if (libLoaded) nativeCancel()
+        val res = JSObject()
+        res.put("cancelled", true)
+        invoke.resolve(res)
+    }
+
+    @Command
+    fun unloadModel(invoke: Invoke) {
+        val args = invoke.parseArgs(UnloadModelArgs::class.java)
+        worker.execute {
+            if (libLoaded) nativeUnloadSlot(args.slot)
             val res = JSObject()
             res.put("unloaded", true)
+            res.put("slot", args.slot)
             invoke.resolve(res)
         }
     }

@@ -153,6 +153,19 @@ jobs:
                       mtxt,
                       count=1,
                   )
+              if "windowSoftInputMode" not in mtxt:
+                  mtxt = re.sub(
+                      r'<activity(?=\s|>)',
+                      '<activity\n            android:windowSoftInputMode="adjustResize"',
+                      mtxt,
+                      count=1,
+                  )
+              else:
+                  mtxt = re.sub(
+                      r'android:windowSoftInputMode="[^"]*"',
+                      'android:windowSoftInputMode="adjustResize"',
+                      mtxt,
+                  )
               manifest.write_text(mtxt, encoding="utf-8")
 
           print("Patched Gradle + AndroidManifest.xml + network_security_config.xml")
@@ -168,20 +181,29 @@ jobs:
           path: |
             vendor/llama.cpp
             build-llama-arm64
-          key: llama-cpp-arm64-b10677-ndk28-16k-kleidiai-i8mm
+          key: llama-cpp-arm64-b13758-ndk28-16k-kleidiai-vulkan
 
       - name: Clone & verify pinned ggml-org/llama.cpp
         if: steps.cache-llama.outputs.cache-hit != 'true'
         env:
-          LLAMA_CPP_REF: b10677
+          LLAMA_CPP_REF: b13758
         run: |
           mkdir -p vendor
           git clone --depth 1 --branch "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp.git vendor/llama.cpp
           grep -q "llama_memory_clear" vendor/llama.cpp/include/llama.h || { echo "::error::llama_memory_clear missing in pinned llama.cpp"; exit 1; }
           grep -q "llama_model_get_vocab" vendor/llama.cpp/include/llama.h || { echo "::error::llama_model_get_vocab missing in pinned llama.cpp"; exit 1; }
+          grep -q "spark2_5" vendor/llama.cpp/src/llama-arch.cpp || { echo "::error::spark2_5 missing in pinned llama.cpp"; exit 1; }
 
-      - name: Build libllama_jni.so (arm64-v8a, 16 KB ELF alignment)
+      - name: Build libllama_jni.so (arm64-v8a, 16 KB ELF alignment, KleidiAI + optional Vulkan)
         run: |
+          VULKAN_FLAGS=""
+          GLSLC_BIN="$NDK_HOME/shader-tools/linux-x86_64/glslc"
+          if [ -x "$GLSLC_BIN" ]; then
+            echo "Enabling GGML_VULKAN using $GLSLC_BIN"
+            VULKAN_FLAGS="-DGGML_VULKAN=ON -DVulkan_GLSLC_EXECUTABLE=$GLSLC_BIN"
+          else
+            echo "Host glslc not found in NDK; building CPU KleidiAI only"
+          fi
           cmake -S src-tauri/gen/android/llama-bridge -B build-llama-arm64 -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -194,7 +216,8 @@ jobs:
             -DCMAKE_CXX_FLAGS="-O3 -march=armv8.6-a+dotprod+fp16+i8mm" \
             -DCMAKE_BUILD_TYPE=Release \
             -DLLAMA_CPP_DIR="$PWD/vendor/llama.cpp" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
+            $VULKAN_FLAGS
           cmake --build build-llama-arm64 --config Release -j $(nproc)
 
       - name: Install LocalLlamaPlugin.kt & jniLibs (arm64-v8a)

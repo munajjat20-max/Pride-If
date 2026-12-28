@@ -8,6 +8,7 @@ import {
   EyeOff,
   FolderOpen,
   FolderSearch,
+  Gauge,
   Play,
   Square,
   RefreshCw,
@@ -15,7 +16,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, formatEngineLabel } from "../api";
-import type { DiscoveredModelFile, EngineSettings, ModelStatus, StorySummary } from "../types";
+import type { BenchmarkResult, DiscoveredModelFile, EngineSettings, ModelStatus, StorySummary } from "../types";
 
 const ENDPOINT_PRESETS = [
   { label: "Termux :8080", url: "http://127.0.0.1:8080/v1/chat/completions" },
@@ -43,6 +44,7 @@ export function SettingsModelsScreen({
   const [scanDir, setScanDir] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [bench, setBench] = useState<BenchmarkResult | null>(null);
   const [busy, setBusy] = useState(false);
 
   const load = async () => {
@@ -152,12 +154,83 @@ export function SettingsModelsScreen({
 
   const unloadNativeGguf = async () => {
     setBusy(true);
-    setFeedback("Unloading native LLM...");
+    setFeedback("Unloading Chat LLM...");
     try {
       const st = await api.unloadEmbeddedGguf();
       setStatus(st);
       onStatusChanged(st);
-      setFeedback("Native LLM unloaded from memory.");
+      setFeedback("Chat LLM unloaded from memory.");
+    } catch (e) {
+      setFeedback(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pickStoryGgufSaf = async () => {
+    setBusy(true);
+    setFeedback("Opening Android file picker for Story Model (optional)...");
+    try {
+      const picked = await api.pickStoryGgufModel();
+      const next = { ...settings, mode: "embedded_gguf", story_gguf_model_path: picked.path };
+      setSettings(next);
+      const st = await api.saveEngineSettings(next);
+      setStatus(st);
+      onStatusChanged(st);
+      const mb = (picked.sizeBytes / (1024 * 1024)).toFixed(1);
+      setFeedback(`Imported Story Model ${picked.name} (${mb} MB).`);
+    } catch (e) {
+      setFeedback(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadStoryNativeGguf = async () => {
+    setBusy(true);
+    setFeedback("Loading Story Model into Slot 1...");
+    try {
+      await api.saveEngineSettings(settings);
+      const st = await api.loadStoryGguf();
+      setStatus(st);
+      onStatusChanged(st);
+      setFeedback(`Story Model loaded (${st.active_model_count ?? 1} model(s) active).`);
+    } catch (e) {
+      setFeedback(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const unloadStoryNativeGguf = async () => {
+    setBusy(true);
+    setFeedback("Unloading Story Model...");
+    try {
+      const st = await api.unloadStoryGguf();
+      setStatus(st);
+      onStatusChanged(st);
+      setFeedback("Story Model unloaded.");
+    } catch (e) {
+      setFeedback(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runBench = async () => {
+    setBusy(true);
+    setBench(null);
+    setFeedback("Running 64-token on-device benchmark...");
+    try {
+      const res = await api.runModelBenchmark(0);
+      setBench(res);
+      if (res.error) {
+        setFeedback(res.error);
+      } else {
+        setFeedback(
+          `Bench done: ${res.decodeTps.toFixed(1)} tok/s decode · ${res.prefillTps.toFixed(1)} tok/s prefill · TTFT ${res.ttftMs.toFixed(0)} ms · RSS ${res.rssMb.toFixed(0)} MB`
+        );
+      }
     } catch (e) {
       setFeedback(String(e));
     } finally {
@@ -399,41 +472,206 @@ export function SettingsModelsScreen({
             </div>
           )}
 
-          {/* Embedded GGUF + SD 1.5 / LCM-LoRA Section */}
+          {/* Embedded GGUF (Single or Dual Model) + Benchmark */}
           {settings.mode === "embedded_gguf" && (
             <div className="space-y-3 pt-1">
-                            <p className="text-[11px] leading-relaxed text-[#9CA3AF]">
-                In-app <code className="text-[#D1D5DB]">llama.cpp</code> JNI bridge runs{" "}
-                <code className="text-[#D1D5DB]">Qwen3-1.7B-abliterated</code> (Q4_K_M) directly on Android — no Termux needed.{" "}
-                <code className="text-[#D1D5DB]">DreamShaper v8</code> and{" "}
-                <code className="text-[#D1D5DB]">LCM-LoRA</code> are optional deferred batch assets (never held resident alongside the LLM).
+              <p className="text-[11px] leading-relaxed text-[#9CA3AF]">
+                Supports <strong className="text-[#F3F5F7]">any GGUF model</strong> (Spark 4B, Qwen3, Llama 3, Gemma, Mistral).
+                Load <strong className="text-[#F3F5F7]">1 model</strong> for all-in-one chat &amp; story, or add an optional{" "}
+                <strong className="text-[#F3F5F7]">2nd Story Model</strong> for dedicated scenario generation.
               </p>
 
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {/* Slot 0: Primary Chat Model */}
+              <div className="space-y-2 rounded-2xl border border-[#26262A] bg-[#12141A] p-3">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-[#F3F5F7]">1. Chat Model (Required)</span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      status?.chat_loaded
+                        ? "bg-emerald-500/15 text-emerald-400"
+                        : "bg-amber-500/15 text-amber-300"
+                    }`}
+                  >
+                    {status?.chat_loaded ? "Loaded" : "Not Loaded"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={pickGgufSaf}
+                    className="flex items-center justify-center gap-1 rounded-xl bg-[#2F80ED] px-2.5 py-2 text-[11px] font-semibold text-white active:scale-[0.98]"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" /> Pick GGUF
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !settings.gguf_model_path.trim()}
+                    onClick={loadNativeGguf}
+                    className="flex items-center justify-center gap-1 rounded-xl border border-[#2F80ED] px-2.5 py-2 text-[11px] font-semibold text-[#60A5FA] disabled:opacity-45"
+                  >
+                    <Play className="h-3.5 w-3.5" /> Load
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !status?.chat_loaded}
+                    onClick={unloadNativeGguf}
+                    className="flex items-center justify-center gap-1 rounded-xl border border-[#262626] bg-[#101010] px-2.5 py-2 text-[11px] font-semibold text-[#D1D5DB] disabled:opacity-45"
+                  >
+                    <Square className="h-3 w-3" /> Unload
+                  </button>
+                </div>
+              </div>
+
+              {/* Slot 1: Optional Story Director Model */}
+              <div className="space-y-2 rounded-2xl border border-[#26262A] bg-[#12141A] p-3">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-[#F3F5F7]">2. Story Model (Optional · Dual AI)</span>
+                  <span className="rounded-full bg-[#222630] px-2 py-0.5 text-[10px] text-[#9CA3AF]">
+                    {status?.story_loaded
+                      ? "Loaded"
+                      : settings.story_gguf_model_path?.trim()
+                      ? "On-demand"
+                      : "Using Chat Model"}
+                  </span>
+                </div>
+                <input
+                  value={settings.story_gguf_model_path || ""}
+                  onChange={(e) =>
+                    setSettings({ ...settings, story_gguf_model_path: e.target.value })
+                  }
+                  placeholder="Leave blank to use Chat Model for everything"
+                  className="w-full rounded-xl border border-[#262626] bg-[#101010] px-3 py-2 text-xs text-[#F3F5F7] outline-none focus:border-[#2F80ED]"
+                />
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={pickStoryGgufSaf}
+                    className="flex items-center justify-center gap-1 rounded-xl border border-[#2F80ED] px-2.5 py-2 text-[11px] font-semibold text-[#60A5FA]"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" /> Pick Story
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !(settings.story_gguf_model_path || "").trim()}
+                    onClick={loadStoryNativeGguf}
+                    className="flex items-center justify-center gap-1 rounded-xl border border-[#262626] bg-[#181B22] px-2.5 py-2 text-[11px] font-semibold text-[#F3F5F7] disabled:opacity-45"
+                  >
+                    <Play className="h-3.5 w-3.5" /> Load
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !status?.story_loaded}
+                    onClick={unloadStoryNativeGguf}
+                    className="flex items-center justify-center gap-1 rounded-xl border border-[#262626] bg-[#101010] px-2.5 py-2 text-[11px] font-semibold text-[#D1D5DB] disabled:opacity-45"
+                  >
+                    <Square className="h-3 w-3" /> Unload
+                  </button>
+                </div>
+              </div>
+
+              {/* Performance & Residency Controls + Benchmark */}
+              <div className="space-y-2.5 rounded-2xl border border-[#26262A] bg-[#12141A] p-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[10px] text-[#8A8F98]">CPU Threads</label>
+                    <div className="grid grid-cols-3 gap-1">
+                      {[2, 4, 6].map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => setSettings({ ...settings, n_threads: t })}
+                          className={`rounded-full py-1 text-[11px] font-semibold ${
+                            (settings.n_threads ?? 4) === t
+                              ? "bg-[#2F80ED] text-white"
+                              : "border border-[#262626] bg-[#101010] text-[#9CA3AF]"
+                          }`}
+                        >
+                          {t}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] text-[#8A8F98]">GPU Layers (Vulkan)</label>
+                    <div className="grid grid-cols-3 gap-1">
+                      {[
+                        { l: "CPU", v: 0 },
+                        { l: "12", v: 12 },
+                        { l: "All", v: 99 },
+                      ].map((opt) => (
+                        <button
+                          key={opt.v}
+                          type="button"
+                          onClick={() => setSettings({ ...settings, n_gpu_layers: opt.v })}
+                          className={`rounded-full py-1 text-[11px] font-semibold ${
+                            (settings.n_gpu_layers ?? 0) === opt.v
+                              ? "bg-[#2F80ED] text-white"
+                              : "border border-[#262626] bg-[#101010] text-[#9CA3AF]"
+                          }`}
+                        >
+                          {opt.l}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[10px] text-[#8A8F98]">Dual-Model Residency</label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {[
+                      { id: "memory_saving", label: "Memory-Saving" },
+                      { id: "fast_switching", label: "Fast-Switching" },
+                    ].map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setSettings({ ...settings, residency_mode: m.id })}
+                        className={`rounded-full py-1.5 text-[11px] font-semibold ${
+                          (settings.residency_mode ?? "memory_saving") === m.id
+                            ? "bg-[#2F80ED] text-white"
+                            : "border border-[#262626] bg-[#101010] text-[#9CA3AF]"
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <button
                   type="button"
-                  disabled={busy}
-                  onClick={pickGgufSaf}
-                  className="flex items-center justify-center gap-1.5 rounded-xl bg-[#2F80ED] px-3 py-2.5 text-xs font-semibold text-white active:scale-[0.98]"
+                  disabled={busy || !status?.chat_loaded}
+                  onClick={runBench}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#2F80ED]/60 bg-[#2F80ED]/10 py-2 text-xs font-semibold text-[#60A5FA] disabled:opacity-45"
                 >
-                  <FolderOpen className="h-4 w-4" /> Pick GGUF (SAF)
+                  <Gauge className="h-4 w-4" /> Run On-Device Speed Benchmark
                 </button>
-                <button
-                  type="button"
-                  disabled={busy || !settings.gguf_model_path.trim()}
-                  onClick={loadNativeGguf}
-                  className="flex items-center justify-center gap-1.5 rounded-xl border border-[#2F80ED] px-3 py-2.5 text-xs font-semibold text-[#60A5FA] disabled:opacity-45"
-                >
-                  <Play className="h-3.5 w-3.5" /> Load Model
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || status?.resident_engine !== "llm_loaded"}
-                  onClick={unloadNativeGguf}
-                  className="flex items-center justify-center gap-1.5 rounded-xl border border-[#262626] bg-[#101010] px-3 py-2.5 text-xs font-semibold text-[#D1D5DB] disabled:opacity-45"
-                >
-                  <Square className="h-3.5 w-3.5" /> Unload
-                </button>
+
+                {bench && !bench.error && (
+                  <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[#101010] p-2 text-center text-[10px]">
+                    <div>
+                      <div className="font-bold tabular-nums text-emerald-400">
+                        {bench.decodeTps.toFixed(1)} t/s
+                      </div>
+                      <div className="text-[#8A8F98]">Decode</div>
+                    </div>
+                    <div>
+                      <div className="font-bold tabular-nums text-[#60A5FA]">
+                        {bench.ttftMs.toFixed(0)} ms
+                      </div>
+                      <div className="text-[#8A8F98]">TTFT</div>
+                    </div>
+                    <div>
+                      <div className="font-bold tabular-nums text-[#F3F5F7]">
+                        {bench.rssMb.toFixed(0)} MB
+                      </div>
+                      <div className="text-[#8A8F98]">RSS (ngl {bench.nGpuLayers})</div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="flex gap-2">

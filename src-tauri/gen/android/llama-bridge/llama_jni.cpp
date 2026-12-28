@@ -1,8 +1,13 @@
 #include <jni.h>
 #include <android/log.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -13,28 +18,78 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
-std::mutex g_mutex;
-llama_model* g_model = nullptr;
-llama_context* g_ctx = nullptr;
-const llama_vocab* g_vocab = nullptr;
-std::string g_loaded_path;
-int g_n_ctx = 4096;
-bool g_backend_init = false;
-// Cached prompt+context token sequence for KV-cache prefix reuse
-std::vector<llama_token> g_cached_tokens;
 
-void free_locked() {
-    if (g_ctx != nullptr) {
-        llama_free(g_ctx);
-        g_ctx = nullptr;
+struct ModelSlot {
+    llama_model* model = nullptr;
+    llama_context* ctx = nullptr;
+    const llama_vocab* vocab = nullptr;
+    std::string loaded_path;
+    int n_ctx = 4096;
+    int n_gpu_layers = 0;
+    int last_load_ms = 0;
+    std::vector<llama_token> cached_tokens;
+};
+
+constexpr int kNumSlots = 2; // 0 = chat, 1 = story
+std::mutex g_mutex;
+ModelSlot g_slots[kNumSlots];
+bool g_backend_init = false;
+std::atomic<bool> g_cancel{false};
+std::mutex g_err_mutex;
+std::string g_last_error;
+
+void llama_log_cb(enum ggml_log_level level, const char* text, void* /* user_data */) {
+    if (!text) return;
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        LOGE("%s", text);
+        std::lock_guard<std::mutex> lk(g_err_mutex);
+        std::string line(text);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        if (!line.empty()) g_last_error = line;
     }
-    if (g_model != nullptr) {
-        llama_model_free(g_model);
-        g_model = nullptr;
+}
+
+void set_last_error(const std::string& msg) {
+    std::lock_guard<std::mutex> lk(g_err_mutex);
+    g_last_error = msg;
+}
+
+std::string get_last_error() {
+    std::lock_guard<std::mutex> lk(g_err_mutex);
+    return g_last_error;
+}
+
+int clamp_slot(jint slot) {
+    return (slot == 1) ? 1 : 0;
+}
+
+void free_slot_locked(ModelSlot& s) {
+    if (s.ctx != nullptr) {
+        llama_free(s.ctx);
+        s.ctx = nullptr;
     }
-    g_vocab = nullptr;
-    g_loaded_path.clear();
-    g_cached_tokens.clear();
+    if (s.model != nullptr) {
+        llama_model_free(s.model);
+        s.model = nullptr;
+    }
+    s.vocab = nullptr;
+    s.loaded_path.clear();
+    s.cached_tokens.clear();
+    s.last_load_ms = 0;
+}
+
+double read_rss_mb() {
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("VmRSS:", 0) == 0) {
+            long kb = 0;
+            if (std::sscanf(line.c_str() + 6, "%ld", &kb) == 1) {
+                return static_cast<double>(kb) / 1024.0;
+            }
+        }
+    }
+    return 0.0;
 }
 
 std::string jstring_to_std(JNIEnv* env, jstring s) {
@@ -50,14 +105,15 @@ jstring std_to_jstring(JNIEnv* env, const std::string& s) {
     return env->NewStringUTF(s.c_str());
 }
 
-// Tracks whether a top-level JSON object started with '{' has fully closed with '}'.
 struct JsonStopTracker {
+    bool enabled = false;
     bool started = false;
     bool in_string = false;
     bool escaped = false;
     int depth = 0;
 
     bool feed(const char* data, int len) {
+        if (!enabled) return false;
         for (int i = 0; i < len; ++i) {
             const char c = data[i];
             if (!started) {
@@ -80,130 +136,79 @@ struct JsonStopTracker {
                 continue;
             }
             if (in_string) continue;
-            if (c == '{') {
-                depth++;
-            } else if (c == '}') {
+            if (c == '{') depth++;
+            else if (c == '}') {
                 depth--;
-                if (depth == 0) {
-                    return true;
-                }
+                if (depth == 0) return true;
             }
         }
         return false;
     }
 };
-} // namespace
 
-extern "C" {
-
-JNIEXPORT jboolean JNICALL
-Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeLoadModel(
-    JNIEnv* env,
-    jobject /* thiz */,
-    jstring jpath,
-    jint n_ctx,
-    jint n_threads
+std::string apply_model_template(
+    const llama_model* model,
+    const std::vector<std::string>& roles,
+    const std::vector<std::string>& contents
 ) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const std::string path = jstring_to_std(env, jpath);
-    if (path.empty()) {
-        LOGE("nativeLoadModel called with empty path");
-        return JNI_FALSE;
+    std::vector<llama_chat_message> msgs;
+    msgs.reserve(roles.size());
+    for (size_t i = 0; i < roles.size(); ++i) {
+        msgs.push_back(llama_chat_message{ roles[i].c_str(), contents[i].c_str() });
     }
 
-    if (g_model && g_ctx && g_loaded_path == path && g_n_ctx == n_ctx) {
-        return JNI_TRUE;
+    const char* tmpl = llama_model_chat_template(model, nullptr);
+    if (tmpl && tmpl[0] != '\0') {
+        int alloc = 512;
+        for (const auto& c : contents) alloc += static_cast<int>(c.size()) * 2 + 64;
+        std::vector<char> buf(alloc);
+        int32_t res = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), true, buf.data(), static_cast<int32_t>(buf.size()));
+        if (res > static_cast<int32_t>(buf.size())) {
+            buf.resize(res + 64);
+            res = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), true, buf.data(), static_cast<int32_t>(buf.size()));
+        }
+        if (res > 0) {
+            std::string formatted(buf.data(), res);
+            // If Qwen3 thinking template didn't suppress think, keep empty think block only for Qwen3 ChatML
+            if (std::string(tmpl).find("<|im_start|>") != std::string::npos &&
+                std::string(tmpl).find("<think>") != std::string::npos &&
+                formatted.find("<think>") == std::string::npos) {
+                formatted += "<think>\n\n</think>\n";
+            }
+            return formatted;
+        }
     }
 
-    free_locked();
-
-    if (!g_backend_init) {
-        llama_backend_init();
-        g_backend_init = true;
+    // Universal ChatML fallback if GGUF has no embedded chat template
+    std::string out;
+    for (size_t i = 0; i < roles.size(); ++i) {
+        out += "<|im_start|>" + roles[i] + "\n" + contents[i] + "<|im_end|>\n";
     }
-
-    llama_model_params mparams = llama_model_default_params();
-    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
-    mparams.use_extra_bufts = true;
-
-    g_model = llama_model_load_from_file(path.c_str(), mparams);
-    if (!g_model) {
-        LOGE("Failed to load GGUF model: %s", path.c_str());
-        return JNI_FALSE;
-    }
-
-    g_vocab = llama_model_get_vocab(g_model);
-    if (!g_vocab) {
-        LOGE("Failed to get vocab from model");
-        free_locked();
-        return JNI_FALSE;
-    }
-
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = n_ctx > 256 ? static_cast<uint32_t>(n_ctx) : 2048;
-    cparams.n_batch = 512;
-    cparams.n_ubatch = 256;
-    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-    const int threads = n_threads > 0 ? n_threads : 4;
-    cparams.n_threads = threads;
-    cparams.n_threads_batch = std::max(threads, 6);
-
-    g_ctx = llama_init_from_model(g_model, cparams);
-    if (!g_ctx) {
-        LOGE("Failed to create llama_context");
-        free_locked();
-        return JNI_FALSE;
-    }
-
-    g_loaded_path = path;
-    g_n_ctx = static_cast<int>(cparams.n_ctx);
-    g_cached_tokens.clear();
-    LOGI("Loaded GGUF model: %s (n_ctx=%d, threads=%d, batch_threads=%d)",
-         path.c_str(), g_n_ctx, cparams.n_threads, cparams.n_threads_batch);
-    return JNI_TRUE;
+    out += "<|im_start|>assistant\n";
+    return out;
 }
 
-JNIEXPORT void JNICALL
-Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeUnloadModel(
-    JNIEnv* /* env */,
-    jobject /* thiz */
+std::string run_generation_locked(
+    ModelSlot& slot,
+    const std::string& prompt,
+    int max_tokens,
+    float temperature,
+    bool json_stop_mode,
+    double* out_ttft_ms = nullptr,
+    double* out_prefill_tps = nullptr,
+    double* out_decode_tps = nullptr
 ) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    free_locked();
-    LOGI("Unloaded GGUF model");
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeIsLoaded(
-    JNIEnv* /* env */,
-    jobject /* thiz */
-) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return (g_model != nullptr && g_ctx != nullptr) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeGenerate(
-    JNIEnv* env,
-    jobject /* thiz */,
-    jstring jprompt,
-    jint max_tokens,
-    jfloat temperature
-) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_model || !g_ctx || !g_vocab) {
-        return std_to_jstring(env, "");
+    if (!slot.model || !slot.ctx || !slot.vocab || prompt.empty()) {
+        return {};
     }
 
-    const std::string prompt = jstring_to_std(env, jprompt);
-    if (prompt.empty()) {
-        return std_to_jstring(env, "");
-    }
+    g_cancel.store(false);
+    const auto t_start = std::chrono::steady_clock::now();
 
     const int n_prompt_cap = static_cast<int>(prompt.size()) + 32;
     std::vector<llama_token> tokens(n_prompt_cap);
     int n_tokens = llama_tokenize(
-        g_vocab,
+        slot.vocab,
         prompt.c_str(),
         static_cast<int32_t>(prompt.size()),
         tokens.data(),
@@ -214,7 +219,7 @@ Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeGenerate(
     if (n_tokens < 0) {
         tokens.resize(-n_tokens);
         n_tokens = llama_tokenize(
-            g_vocab,
+            slot.vocab,
             prompt.c_str(),
             static_cast<int32_t>(prompt.size()),
             tokens.data(),
@@ -224,18 +229,15 @@ Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeGenerate(
         );
     }
     if (n_tokens <= 0) {
-        LOGE("Tokenization failed");
-        return std_to_jstring(env, "");
+        set_last_error("Tokenization failed");
+        return {};
     }
     tokens.resize(n_tokens);
 
-    const int max_gen = max_tokens > 0 ? max_tokens : 256;
-    if (n_tokens + max_gen >= g_n_ctx) {
-        const int keep = g_n_ctx - max_gen - 16;
-        if (keep <= 0) {
-            return std_to_jstring(env, "");
-        }
-        // Preserve the leading system prompt / character identity instead of chopping it off.
+    const int max_gen = max_tokens > 0 ? max_tokens : 200;
+    if (n_tokens + max_gen >= slot.n_ctx) {
+        const int keep = slot.n_ctx - max_gen - 16;
+        if (keep <= 0) return {};
         const int keep_head = std::min(512, keep / 2);
         const int keep_tail = keep - keep_head;
         if (n_tokens > keep) {
@@ -248,47 +250,48 @@ Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeGenerate(
         }
     }
 
-    // Reuse KV-cache entries for the longest shared prefix with the previous turn.
     int common_len = 0;
-    const int min_len = std::min(static_cast<int>(g_cached_tokens.size()), n_tokens);
-    while (common_len < min_len && g_cached_tokens[common_len] == tokens[common_len]) {
+    const int min_len = std::min(static_cast<int>(slot.cached_tokens.size()), n_tokens);
+    while (common_len < min_len && slot.cached_tokens[common_len] == tokens[common_len]) {
         ++common_len;
     }
-    // Always re-evaluate at least the final prompt token so logits are fresh.
     if (common_len >= n_tokens && n_tokens > 0) {
         common_len = n_tokens - 1;
     }
 
-    llama_memory_t mem = llama_get_memory(g_ctx);
+    llama_memory_t mem = llama_get_memory(slot.ctx);
     if (common_len == 0) {
         llama_memory_clear(mem, true);
-    } else if (common_len < static_cast<int>(g_cached_tokens.size())) {
+    } else if (common_len < static_cast<int>(slot.cached_tokens.size())) {
         if (!llama_memory_seq_rm(mem, 0, common_len, -1)) {
             llama_memory_clear(mem, true);
             common_len = 0;
         }
     }
 
-    // Decode only the uncached suffix of the prompt.
+    const int eval_prompt_tokens = n_tokens - common_len;
     const int n_batch = 512;
     for (int i = common_len; i < n_tokens; i += n_batch) {
+        if (g_cancel.load()) return {};
         const int cur = std::min(n_batch, n_tokens - i);
         llama_batch batch = llama_batch_get_one(tokens.data() + i, cur);
-        if (llama_decode(g_ctx, batch) != 0) {
-            LOGE("Prompt llama_decode failed at offset %d (retrying clean)", i);
+        if (llama_decode(slot.ctx, batch) != 0) {
+            set_last_error("Prompt llama_decode failed");
             llama_memory_clear(mem, true);
-            g_cached_tokens.clear();
-            return std_to_jstring(env, "");
+            slot.cached_tokens.clear();
+            return {};
         }
     }
 
-    // Cache the evaluated prompt tokens so the next turn starts from the shared prefix.
-    g_cached_tokens = tokens;
+    const auto t_prefill_end = std::chrono::steady_clock::now();
+    slot.cached_tokens = tokens;
 
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
-    // Anti-repetition penalty (prevents 1.7B models from echoing previous replies)
-    llama_sampler_chain_add(smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(g_vocab), 64, 1.15f, 0.05f, 0.05f));
+    llama_sampler_chain_add(
+        smpl,
+        llama_sampler_init_penalties(llama_vocab_n_tokens(slot.vocab), 64, 1.15f, 0.05f, 0.05f)
+    );
     if (temperature <= 0.01f) {
         llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
     } else {
@@ -302,38 +305,287 @@ Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeGenerate(
     output.reserve(max_gen * 4);
     char buf[256];
     JsonStopTracker json_stop;
+    json_stop.enabled = json_stop_mode;
+
+    int gen_count = 0;
+    auto t_first_tok = t_prefill_end;
 
     for (int step = 0; step < max_gen; ++step) {
-        const llama_token tok = llama_sampler_sample(smpl, g_ctx, -1);
-        if (llama_vocab_is_eog(g_vocab, tok)) {
+        if (g_cancel.load()) break;
+        const llama_token tok = llama_sampler_sample(smpl, slot.ctx, -1);
+        if (step == 0) t_first_tok = std::chrono::steady_clock::now();
+        if (llama_vocab_is_eog(slot.vocab, tok)) {
             break;
         }
-        const int n = llama_token_to_piece(g_vocab, tok, buf, sizeof(buf), 0, true);
+        const int n = llama_token_to_piece(slot.vocab, tok, buf, sizeof(buf), 0, true);
         if (n > 0) {
             output.append(buf, n);
-            const size_t stop_pos = output.find("<|im_end|>");
-            if (stop_pos != std::string::npos) {
-                output.erase(stop_pos);
+            gen_count++;
+            const size_t stop_im = output.find("<|im_end|>");
+            if (stop_im != std::string::npos) {
+                output.erase(stop_im);
+                break;
+            }
+            const size_t stop_eot = output.find("<|eot_id|>");
+            if (stop_eot != std::string::npos) {
+                output.erase(stop_eot);
                 break;
             }
             if (json_stop.feed(buf, n)) {
                 break;
             }
         }
-        // Track generated token inside cached sequence so KV positions stay consistent.
-        if (static_cast<int>(g_cached_tokens.size()) + 1 < g_n_ctx) {
-            g_cached_tokens.push_back(tok);
+        if (static_cast<int>(slot.cached_tokens.size()) + 1 < slot.n_ctx) {
+            slot.cached_tokens.push_back(tok);
         }
         llama_token next_tok = tok;
         llama_batch next_batch = llama_batch_get_one(&next_tok, 1);
-        if (llama_decode(g_ctx, next_batch) != 0) {
+        if (llama_decode(slot.ctx, next_batch) != 0) {
             LOGE("Decode step failed at %d", step);
             break;
         }
     }
 
+    const auto t_end = std::chrono::steady_clock::now();
     llama_sampler_free(smpl);
-    return std_to_jstring(env, output);
+
+    if (out_ttft_ms) {
+        *out_ttft_ms = std::chrono::duration<double, std::milli>(t_first_tok - t_start).count();
+    }
+    if (out_prefill_tps) {
+        const double prefill_s = std::chrono::duration<double>(t_prefill_end - t_start).count();
+        *out_prefill_tps = (prefill_s > 0.0001) ? (eval_prompt_tokens / prefill_s) : 0.0;
+    }
+    if (out_decode_tps) {
+        const double decode_s = std::chrono::duration<double>(t_end - t_first_tok).count();
+        *out_decode_tps = (decode_s > 0.0001 && gen_count > 1) ? ((gen_count - 1) / decode_s) : 0.0;
+    }
+    return output;
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jstring JNICALL
+Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeLastError(
+    JNIEnv* env,
+    jobject /* thiz */
+) {
+    return std_to_jstring(env, get_last_error());
+}
+
+JNIEXPORT void JNICALL
+Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeCancel(
+    JNIEnv* /* env */,
+    jobject /* thiz */
+) {
+    g_cancel.store(true);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeLoadSlot(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint slotIdx,
+    jstring jpath,
+    jint n_ctx,
+    jint n_threads,
+    jint n_gpu_layers
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ModelSlot& slot = g_slots[clamp_slot(slotIdx)];
+    const std::string path = jstring_to_std(env, jpath);
+    if (path.empty()) {
+        set_last_error("GGUF path is empty");
+        return JNI_FALSE;
+    }
+
+    if (slot.model && slot.ctx && slot.loaded_path == path &&
+        slot.n_ctx == n_ctx && slot.n_gpu_layers == n_gpu_layers) {
+        return JNI_TRUE;
+    }
+
+    free_slot_locked(slot);
+    set_last_error("");
+
+    if (!g_backend_init) {
+        llama_log_set(llama_log_cb, nullptr);
+        llama_backend_init();
+        g_backend_init = true;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    llama_model_params mparams = llama_model_default_params();
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    mparams.use_extra_bufts = true;
+    mparams.n_gpu_layers = n_gpu_layers > 0 ? n_gpu_layers : 0;
+
+    slot.model = llama_model_load_from_file(path.c_str(), mparams);
+    if (!slot.model && n_gpu_layers > 0) {
+        // Automatic CPU fallback if GPU offload failed on this driver/model
+        LOGE("GPU offload (ngl=%d) failed; retrying CPU fallback", n_gpu_layers);
+        mparams.n_gpu_layers = 0;
+        slot.model = llama_model_load_from_file(path.c_str(), mparams);
+    }
+    if (!slot.model) {
+        if (get_last_error().empty()) {
+            set_last_error("llama_model_load_from_file failed for " + path);
+        }
+        return JNI_FALSE;
+    }
+
+    slot.vocab = llama_model_get_vocab(slot.model);
+    if (!slot.vocab) {
+        set_last_error("Failed to get vocab from GGUF model");
+        free_slot_locked(slot);
+        return JNI_FALSE;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = n_ctx > 256 ? static_cast<uint32_t>(n_ctx) : 2048;
+    cparams.n_batch = 512;
+    cparams.n_ubatch = 256;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    const int threads = n_threads > 0 ? n_threads : 4;
+    cparams.n_threads = threads;
+    cparams.n_threads_batch = std::max(threads, 6);
+
+    slot.ctx = llama_init_from_model(slot.model, cparams);
+    if (!slot.ctx) {
+        set_last_error("Failed to create llama_context (try lower n_ctx)");
+        free_slot_locked(slot);
+        return JNI_FALSE;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    slot.loaded_path = path;
+    slot.n_ctx = static_cast<int>(cparams.n_ctx);
+    slot.n_gpu_layers = mparams.n_gpu_layers;
+    slot.last_load_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+    slot.cached_tokens.clear();
+    LOGI("Loaded slot %d: %s (n_ctx=%d, threads=%d, ngl=%d, load_ms=%d)",
+         clamp_slot(slotIdx), path.c_str(), slot.n_ctx, cparams.n_threads, slot.n_gpu_layers, slot.last_load_ms);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeUnloadSlot(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jint slotIdx
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    free_slot_locked(g_slots[clamp_slot(slotIdx)]);
+    LOGI("Unloaded slot %d", clamp_slot(slotIdx));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeIsSlotLoaded(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jint slotIdx
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const ModelSlot& slot = g_slots[clamp_slot(slotIdx)];
+    return (slot.model != nullptr && slot.ctx != nullptr) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeGenerateChatSlot(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint slotIdx,
+    jobjectArray jroles,
+    jobjectArray jcontents,
+    jint max_tokens,
+    jfloat temperature,
+    jboolean json_stop_mode
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ModelSlot& slot = g_slots[clamp_slot(slotIdx)];
+    if (!slot.model || !slot.ctx || !slot.vocab) {
+        return std_to_jstring(env, "");
+    }
+
+    const jsize n = env->GetArrayLength(jroles);
+    std::vector<std::string> roles;
+    std::vector<std::string> contents;
+    roles.reserve(n);
+    contents.reserve(n);
+    for (jsize i = 0; i < n; ++i) {
+        jstring r = static_cast<jstring>(env->GetObjectArrayElement(jroles, i));
+        jstring c = static_cast<jstring>(env->GetObjectArrayElement(jcontents, i));
+        roles.push_back(jstring_to_std(env, r));
+        contents.push_back(jstring_to_std(env, c));
+        env->DeleteLocalRef(r);
+        env->DeleteLocalRef(c);
+    }
+
+    const std::string prompt = apply_model_template(slot.model, roles, contents);
+    const std::string out = run_generation_locked(slot, prompt, max_tokens, temperature, json_stop_mode == JNI_TRUE);
+    return std_to_jstring(env, out);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeGenerateSlot(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint slotIdx,
+    jstring jprompt,
+    jint max_tokens,
+    jfloat temperature,
+    jboolean json_stop_mode
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ModelSlot& slot = g_slots[clamp_slot(slotIdx)];
+    const std::string prompt = jstring_to_std(env, jprompt);
+    const std::string out = run_generation_locked(slot, prompt, max_tokens, temperature, json_stop_mode == JNI_TRUE);
+    return std_to_jstring(env, out);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeBenchmarkSlot(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint slotIdx,
+    jint gen_tokens
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ModelSlot& slot = g_slots[clamp_slot(slotIdx)];
+    if (!slot.model || !slot.ctx || !slot.vocab) {
+        return std_to_jstring(env, "{\"error\":\"Model slot is not loaded\"}");
+    }
+
+    // Clear KV cache so benchmark measures cold prefill + decode cleanly
+    llama_memory_clear(llama_get_memory(slot.ctx), true);
+    slot.cached_tokens.clear();
+
+    std::vector<std::string> roles = { "system", "user" };
+    std::vector<std::string> contents = {
+        "You are a concise, natural friend texting back.",
+        "Hey! Tell me a short story about walking through a neon city after rain in three sentences."
+    };
+    const std::string prompt = apply_model_template(slot.model, roles, contents);
+
+    double ttft_ms = 0.0, prefill_tps = 0.0, decode_tps = 0.0;
+    const int n_gen = gen_tokens > 8 ? gen_tokens : 64;
+    const std::string sample = run_generation_locked(
+        slot, prompt, n_gen, 0.7f, false, &ttft_ms, &prefill_tps, &decode_tps
+    );
+    const double rss_mb = read_rss_mb();
+
+    std::ostringstream oss;
+    oss << "{"
+        << "\"ttftMs\":" << ttft_ms << ","
+        << "\"prefillTps\":" << prefill_tps << ","
+        << "\"decodeTps\":" << decode_tps << ","
+        << "\"rssMb\":" << rss_mb << ","
+        << "\"loadMs\":" << slot.last_load_ms << ","
+        << "\"nGpuLayers\":" << slot.n_gpu_layers << ","
+        << "\"sampleChars\":" << sample.size()
+        << "}";
+    return std_to_jstring(env, oss.str());
 }
 
 } // extern "C"

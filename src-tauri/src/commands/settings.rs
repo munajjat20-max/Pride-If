@@ -155,21 +155,32 @@ fn compute_status(state: &AppState, s: &EngineSettings) -> ModelStatus {
     let embedded = crate::ai::local_gguf::is_embedded_enabled();
     let img_enabled = cfg!(feature = "local-image");
     let gguf_exists = !s.gguf_model_path.trim().is_empty() && Path::new(s.gguf_model_path.trim()).exists();
+    let story_gguf_exists =
+        !s.story_gguf_model_path.trim().is_empty() && Path::new(s.story_gguf_model_path.trim()).exists();
     let sd_exists = !s.sd_model_path.trim().is_empty() && Path::new(s.sd_model_path.trim()).exists();
     let sd_lora_exists = !s.sd_lora_path.trim().is_empty() && Path::new(s.sd_lora_path.trim()).exists();
 
-    let (resident_engine, last_source, last_latency_ms, last_error) = state
+    let (resident_engine, chat_loaded, story_loaded, last_source, last_latency_ms, last_error) = state
         .coordinator
         .lock()
         .map(|c| {
             (
                 c.label().to_string(),
+                c.chat_loaded,
+                c.story_loaded,
                 c.last_source.clone(),
                 c.last_latency_ms,
                 c.last_error.clone(),
             )
         })
-        .unwrap_or_else(|_| ("unloaded".into(), "offline_sim".into(), None, None));
+        .unwrap_or_else(|_| ("unloaded".into(), false, false, "offline_sim".into(), None, None));
+
+    let active_model_count: u8 = (if chat_loaded { 1 } else { 0 }) + (if story_loaded { 1 } else { 0 });
+    let ai_ready = match s.mode.as_str() {
+        "embedded_gguf" => chat_loaded,
+        "local_http" => !s.local_http_url.trim().is_empty(),
+        _ => false,
+    };
 
     match s.mode.as_str() {
         "local_http" => ModelStatus {
@@ -196,25 +207,38 @@ fn compute_status(state: &AppState, s: &EngineSettings) -> ModelStatus {
             last_error,
             models_dir: state.models_dir.to_string_lossy().to_string(),
             gguf_exists,
+            story_gguf_exists,
+            chat_loaded,
+            story_loaded,
+            active_model_count: if ai_ready { 1 } else { 0 },
+            ai_ready,
             sd_exists,
             sd_lora_exists,
         },
         "embedded_gguf" => ModelStatus {
             mode: "embedded_gguf".into(),
-            badge_text: if embedded && gguf_exists {
-                "1.7B Ready".into()
+            badge_text: if chat_loaded && story_loaded {
+                "Dual AI".into()
+            } else if chat_loaded {
+                "AI Loaded".into()
+            } else if gguf_exists {
+                "Load Model".into()
             } else {
-                "GGUF Hook".into()
+                "No Model".into()
             },
-            dot_color: if embedded && gguf_exists {
-                "purple".into()
+            dot_color: if chat_loaded {
+                "green".into()
             } else {
                 "amber".into()
             },
-            detail: if embedded {
-                format!("Embedded GGUF: {} (exists: {})", s.gguf_model_path, gguf_exists)
+            detail: if chat_loaded && story_loaded {
+                format!("Dual-Model Active: Chat + Story loaded ({}, ngl={})", s.residency_mode, s.n_gpu_layers)
+            } else if chat_loaded {
+                format!("Single-Model Active: {} (ngl={})", s.gguf_model_path, s.n_gpu_layers)
+            } else if embedded {
+                "Pick and load at least 1 GGUF model to play.".into()
             } else {
-                "Native JNI bridge is active on Android APK builds. On desktop, falling back to offline_sim.".into()
+                "Native JNI bridge is active on Android APK builds.".into()
             },
             embedded_feature_enabled: embedded,
             image_feature_enabled: img_enabled,
@@ -224,14 +248,19 @@ fn compute_status(state: &AppState, s: &EngineSettings) -> ModelStatus {
             last_error,
             models_dir: state.models_dir.to_string_lossy().to_string(),
             gguf_exists,
+            story_gguf_exists,
+            chat_loaded,
+            story_loaded,
+            active_model_count,
+            ai_ready,
             sd_exists,
             sd_lora_exists,
         },
         _ => ModelStatus {
             mode: "offline_sim".into(),
-            badge_text: "Offline Sim".into(),
-            dot_color: "green".into(),
-            detail: "Deterministic local narrative & memory engine active (zero downloads needed).".into(),
+            badge_text: "No AI".into(),
+            dot_color: "amber".into(),
+            detail: "Load a local GGUF model or configure Local HTTP in Models & Settings to play.".into(),
             embedded_feature_enabled: embedded,
             image_feature_enabled: img_enabled,
             resident_engine,
@@ -240,6 +269,11 @@ fn compute_status(state: &AppState, s: &EngineSettings) -> ModelStatus {
             last_error,
             models_dir: state.models_dir.to_string_lossy().to_string(),
             gguf_exists,
+            story_gguf_exists,
+            chat_loaded,
+            story_loaded,
+            active_model_count: 0,
+            ai_ready: false,
             sd_exists,
             sd_lora_exists,
         },
@@ -275,19 +309,25 @@ pub fn load_embedded_gguf(state: State<'_, AppState>) -> AppResult<ModelStatus> 
         .clone();
     let gguf_path = settings.gguf_model_path.trim().to_string();
     if gguf_path.is_empty() {
-        return Err(AppError::Engine("Pick or enter a GGUF model path first.".into()));
+        return Err(AppError::Engine("Pick or enter a Chat GGUF model path first.".into()));
     }
-    let loaded = crate::ai::local_gguf::load_model(&gguf_path, settings.n_ctx, 4)
-        .map_err(AppError::Engine)?;
+    let loaded = crate::ai::local_gguf::load_slot(
+        crate::ai::local_gguf::SLOT_CHAT,
+        &gguf_path,
+        settings.n_ctx,
+        settings.n_threads,
+        settings.n_gpu_layers,
+    )
+    .map_err(AppError::Engine)?;
     if !loaded {
-        return Err(AppError::Engine(format!("Failed to load GGUF model: {gguf_path}")));
+        return Err(AppError::Engine(format!("Failed to load Chat GGUF model: {gguf_path}")));
     }
     if let Ok(mut coord) = state.coordinator.lock() {
         let label = std::path::Path::new(&gguf_path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "gguf".to_string());
-        coord.set_llm_loaded(&label);
+            .unwrap_or_else(|| "chat-gguf".to_string());
+        coord.set_slot_loaded(crate::ai::local_gguf::SLOT_CHAT, &label);
     }
     Ok(compute_status(&state, &settings))
 }
@@ -299,11 +339,82 @@ pub fn unload_embedded_gguf(state: State<'_, AppState>) -> AppResult<ModelStatus
         .lock()
         .map_err(|_| AppError::Engine("Lock poisoned".into()))?
         .clone();
-    let _ = crate::ai::local_gguf::unload_model();
     if let Ok(mut coord) = state.coordinator.lock() {
-        coord.set_unloaded();
+        coord.set_slot_unloaded(crate::ai::local_gguf::SLOT_CHAT);
     }
     Ok(compute_status(&state, &settings))
+}
+
+#[tauri::command]
+pub fn pick_story_gguf_model(state: State<'_, AppState>) -> AppResult<crate::ai::local_gguf::PickedModelResult> {
+    let picked = crate::ai::local_gguf::pick_gguf_model().map_err(AppError::Engine)?;
+    let mut settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    settings.story_gguf_model_path = picked.path.clone();
+    if settings.mode != "embedded_gguf" {
+        settings.mode = "embedded_gguf".to_string();
+    }
+    let json = serde_json::to_string_pretty(&*settings)
+        .map_err(|e| AppError::Engine(format!("Serialize settings failed: {e}")))?;
+    let _ = std::fs::write(state.data_dir.join("settings.json"), json);
+    Ok(picked)
+}
+
+#[tauri::command]
+pub fn load_story_gguf(state: State<'_, AppState>) -> AppResult<ModelStatus> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?
+        .clone();
+    let story_path = settings.story_gguf_model_path.trim().to_string();
+    if story_path.is_empty() {
+        return Err(AppError::Engine("Pick or enter a Story GGUF model path first.".into()));
+    }
+    let loaded = crate::ai::local_gguf::load_slot(
+        crate::ai::local_gguf::SLOT_STORY,
+        &story_path,
+        settings.n_ctx,
+        settings.n_threads,
+        settings.n_gpu_layers,
+    )
+    .map_err(AppError::Engine)?;
+    if !loaded {
+        return Err(AppError::Engine(format!("Failed to load Story GGUF model: {story_path}")));
+    }
+    if let Ok(mut coord) = state.coordinator.lock() {
+        let label = std::path::Path::new(&story_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "story-gguf".to_string());
+        coord.set_slot_loaded(crate::ai::local_gguf::SLOT_STORY, &label);
+    }
+    Ok(compute_status(&state, &settings))
+}
+
+#[tauri::command]
+pub fn unload_story_gguf(state: State<'_, AppState>) -> AppResult<ModelStatus> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?
+        .clone();
+    if let Ok(mut coord) = state.coordinator.lock() {
+        coord.set_slot_unloaded(crate::ai::local_gguf::SLOT_STORY);
+    }
+    Ok(compute_status(&state, &settings))
+}
+
+#[tauri::command]
+pub fn run_model_benchmark(slot: u8) -> AppResult<crate::ai::local_gguf::BenchmarkResult> {
+    crate::ai::local_gguf::benchmark_slot(slot, 64).map_err(AppError::Engine)
+}
+
+#[tauri::command]
+pub fn cancel_model_generation() -> AppResult<()> {
+    crate::ai::local_gguf::cancel_generation().map_err(AppError::Engine)
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlayerPersona {
