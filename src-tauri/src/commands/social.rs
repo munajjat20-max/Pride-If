@@ -1,0 +1,984 @@
+use rusqlite::{params, Connection};
+use tauri::State;
+
+use crate::ai::engine::{generate_dm_reply, generate_social_post, DmGenInput};
+use crate::commands::clock::advance_clock_and_simulate;
+use crate::db::memory::{format_memories_for_prompt, insert_memory, record_raw_event, retrieve_scored_memories, NewMemory};
+use crate::db::sanitize::strip_control_tokens;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    DmMessageView, DmSendResult, DmThreadView, NotificationView, PostReplyView, PostView,
+};
+use crate::sim::clock::{compute_clock, current_clock, format_relative_minutes, real_unix_now, set_elapsed_minutes};
+use crate::sim::consolidation::update_blank_slate_if_needed;
+use crate::sim::director::offline_generate_reply_to_post;
+use crate::sim::epistemic::{fanout_public_memory, maybe_leak_rumor};
+use crate::sim::schedules::get_live_availability;
+use crate::sim::stats::{compute_post_engagement, derive_relationship_label};
+use crate::state::AppState;
+
+fn fetch_replies_for_post(conn: &Connection, post_id: i64) -> AppResult<Vec<PostReplyView>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.post_id, r.author_id, c.name, c.handle, c.is_verified, c.gender_type,
+                r.content, r.game_day, r.game_time_label, r.created_at_min, r.likes_count
+         FROM post_replies r
+         JOIN characters c ON c.id = r.author_id
+         WHERE r.post_id = ?1
+         ORDER BY r.id ASC",
+    )?;
+    let mut out = Vec::new();
+    let rows = stmt.query_map(params![post_id], |r| {
+        let verified: i64 = r.get(5)?;
+        Ok(PostReplyView {
+            id: r.get(0)?,
+            post_id: r.get(1)?,
+            author_id: r.get(2)?,
+            author_name: r.get(3)?,
+            author_handle: r.get(4)?,
+            author_verified: verified == 1,
+            author_gender: r.get(6)?,
+            content: r.get(7)?,
+            game_day: r.get(8)?,
+            game_time_label: r.get(9)?,
+            created_at_min: r.get(10)?,
+            likes_count: r.get(11)?,
+        })
+    })?;
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub fn query_posts(conn: &Connection, author_filter: Option<&str>, limit: i64) -> AppResult<Vec<PostView>> {
+    let clock = current_clock(conn)?;
+    let mut posts_raw = Vec::new();
+    let sql = if author_filter.is_some() {
+        "SELECT p.id, p.author_id, c.name, c.handle, c.is_verified, c.gender_type,
+                p.content, p.mood, p.topic_tag, p.game_day, p.game_time_label,
+                p.created_at_min, p.likes_count, p.reposts_count,
+                p.is_bookmarked, p.is_player_liked, p.is_player_reposted, p.is_gossip_post
+         FROM posts p
+         JOIN characters c ON c.id = p.author_id
+         WHERE p.author_id = ?1
+         ORDER BY p.id DESC LIMIT ?2"
+    } else {
+        "SELECT p.id, p.author_id, c.name, c.handle, c.is_verified, c.gender_type,
+                p.content, p.mood, p.topic_tag, p.game_day, p.game_time_label,
+                p.created_at_min, p.likes_count, p.reposts_count,
+                p.is_bookmarked, p.is_player_liked, p.is_player_reposted, p.is_gossip_post
+         FROM posts p
+         JOIN characters c ON c.id = p.author_id
+         ORDER BY p.id DESC LIMIT ?1"
+    };
+
+    let mut stmt = conn.prepare(sql)?;
+    let map_fn = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PostView> {
+        let created_min: i64 = r.get(11)?;
+        Ok(PostView {
+            id: r.get(0)?,
+            author_id: r.get(1)?,
+            author_name: r.get(2)?,
+            author_handle: r.get(3)?,
+            author_verified: r.get::<_, i64>(4)? == 1,
+            author_gender: r.get(5)?,
+            content: r.get(6)?,
+            mood: r.get(7)?,
+            topic_tag: r.get(8)?,
+            game_day: r.get(9)?,
+            game_time_label: r.get(10)?,
+            created_at_min: created_min,
+            relative_label: format_relative_minutes(clock.elapsed_minutes - created_min),
+            likes_count: r.get(12)?,
+            reposts_count: r.get(13)?,
+            reply_count: 0,
+            is_bookmarked: r.get::<_, i64>(14)? == 1,
+            is_player_liked: r.get::<_, i64>(15)? == 1,
+            is_player_reposted: r.get::<_, i64>(16)? == 1,
+            is_gossip_post: r.get::<_, i64>(17)? == 1,
+            latest_reply: None,
+            replies: Vec::new(),
+        })
+    };
+
+    if let Some(aid) = author_filter {
+        let rows = stmt.query_map(params![aid, limit], map_fn)?;
+        for row in rows {
+            posts_raw.push(row?);
+        }
+    } else {
+        let rows = stmt.query_map(params![limit], map_fn)?;
+        for row in rows {
+            posts_raw.push(row?);
+        }
+    }
+
+    for post in &mut posts_raw {
+        let reps = fetch_replies_for_post(conn, post.id)?;
+        post.reply_count = reps.len() as i64;
+        post.latest_reply = reps.last().cloned();
+        post.replies = reps;
+    }
+    Ok(posts_raw)
+}
+
+#[tauri::command]
+pub fn get_feed(state: State<'_, AppState>, limit: Option<i64>) -> AppResult<Vec<PostView>> {
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    query_posts(&active.conn, None, limit.unwrap_or(40).clamp(1, 100))
+}
+
+#[tauri::command]
+pub fn create_post(
+    state: State<'_, AppState>,
+    content: String,
+    topic_tag: Option<String>,
+) -> AppResult<PostView> {
+    let clean_text = strip_control_tokens(&content);
+    if clean_text.is_empty() {
+        return Err(AppError::Validation("Post content cannot be empty.".into()));
+    }
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let conn = &active.conn;
+
+    let old_clock = current_clock(conn)?;
+    let clock = set_elapsed_minutes(conn, old_clock.elapsed_minutes + 15, real_unix_now())?;
+    let (player_id, player_name, player_handle, followers, aura): (String, String, String, i64, f64) =
+        conn.query_row(
+            "SELECT id, name, handle, followers, aura FROM characters WHERE is_player = 1 LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+
+    let (likes, reposts) = compute_post_engagement(followers, aura, "drama", clock.elapsed_minutes);
+    conn.execute(
+        "INSERT INTO posts (author_id, content, mood, topic_tag, game_day, game_time_label, created_at_min, likes_count, reposts_count, is_gossip_post)
+         VALUES (?1,?2,'neutral',?3,?4,?5,?6,?7,?8,0)",
+        params![
+            player_id,
+            clean_text,
+            topic_tag.as_deref().unwrap_or("post"),
+            clock.game_day,
+            clock.display_label,
+            clock.elapsed_minutes,
+            likes,
+            reposts
+        ],
+    )?;
+    let post_id = conn.last_insert_rowid();
+
+    let ev_id = record_raw_event(
+        conn,
+        &clock,
+        "post",
+        Some(&player_id),
+        "public",
+        Some("Feed"),
+        &serde_json::json!({ "post_id": post_id, "content": clean_text }).to_string(),
+    )?;
+
+    fanout_public_memory(
+        conn,
+        &player_id,
+        None,
+        &clock,
+        "Feed",
+        5,
+        Some(ev_id),
+        "post",
+        &format!("@{} posted: {}", player_handle, clean_text),
+    )?;
+
+    // One NPC reacts automatically
+    let reactor: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT id, name, behavior FROM characters WHERE is_player = 0 ORDER BY last_posted_min ASC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    if let Some((rid, rname, rbeh)) = reactor {
+        let (rep_text, _, aura_d, humor_d, note) =
+            offline_generate_reply_to_post(&rname, &rbeh, &clean_text, &clock);
+        conn.execute(
+            "INSERT INTO post_replies (post_id, author_id, content, game_day, game_time_label, created_at_min, likes_count)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![post_id, rid, rep_text, clock.game_day, clock.display_label, clock.elapsed_minutes + 2, 8],
+        )?;
+        let actors = serde_json::to_string(&vec![rname.clone()])?;
+        conn.execute(
+            "INSERT INTO notifications (kind, actor_names_json, target_post_id, preview_text, game_day, game_time_label, created_at_min, is_read)
+             VALUES ('reply', ?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![actors, post_id, format!("{}: {}", rname, rep_text), clock.game_day, clock.display_label, clock.elapsed_minutes + 2],
+        )?;
+        conn.execute(
+            "UPDATE characters SET aura = MIN(100.0, MAX(0.0, aura + ?1)), humor = MIN(100.0, MAX(0.0, humor + ?2)), followers = followers + 12 WHERE id = ?3",
+            params![aura_d, humor_d, player_id],
+        )?;
+        insert_memory(
+            conn,
+            NewMemory {
+                owner_char_id: &rid,
+                subject_char_id: Some(&player_id),
+                clock: &clock,
+                location: Some("Feed"),
+                memory_kind: "episodic",
+                visibility: "public",
+                confidence: 1.0,
+                importance: 4,
+                emotional_salience: 0.4,
+                is_pinned: false,
+                source_event_id: Some(ev_id),
+                source_type: "reply",
+                memory_text: &note,
+            },
+        )?;
+    }
+
+    conn.execute("UPDATE story_meta SET player_action_count = player_action_count + 1", [])?;
+    conn.execute(
+        "UPDATE beats SET progress_pct = MIN(100, progress_pct + 8) WHERE status = 'active'",
+        [],
+    )?;
+    update_blank_slate_if_needed(conn)?;
+    let _ = player_name;
+
+    let all = query_posts(conn, None, 1)?;
+    all.into_iter().next().ok_or_else(|| AppError::NotFound("Created post missing".into()))
+}
+
+#[tauri::command]
+pub fn reply_post(
+    state: State<'_, AppState>,
+    post_id: i64,
+    content: String,
+) -> AppResult<PostReplyView> {
+    let clean_text = strip_control_tokens(&content);
+    if clean_text.is_empty() {
+        return Err(AppError::Validation("Reply cannot be empty.".into()));
+    }
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let conn = &active.conn;
+
+    let old_clock = current_clock(conn)?;
+    let clock = set_elapsed_minutes(conn, old_clock.elapsed_minutes + 6, real_unix_now())?;
+    let (player_id, player_name, player_handle, player_gender): (String, String, String, String) =
+        conn.query_row(
+            "SELECT id, name, handle, gender_type FROM characters WHERE is_player = 1 LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    let post_author_id: String = conn.query_row(
+        "SELECT author_id FROM posts WHERE id = ?1",
+        params![post_id],
+        |r| r.get(0),
+    )?;
+
+    conn.execute(
+        "INSERT INTO post_replies (post_id, author_id, content, game_day, game_time_label, created_at_min, likes_count)
+         VALUES (?1,?2,?3,?4,?5,?6,1)",
+        params![post_id, player_id, clean_text, clock.game_day, clock.display_label, clock.elapsed_minutes],
+    )?;
+    let reply_id = conn.last_insert_rowid();
+
+    fanout_public_memory(
+        conn,
+        &player_id,
+        Some(&post_author_id),
+        &clock,
+        "Reply Thread",
+        4,
+        None,
+        "reply",
+        &format!("@{} replied on a post: {}", player_handle, clean_text),
+    )?;
+
+    conn.execute(
+        "UPDATE characters SET humor = MIN(100.0, humor + 0.5), aura = MIN(100.0, aura + 0.3) WHERE id = ?1",
+        params![player_id],
+    )?;
+    conn.execute("UPDATE story_meta SET player_action_count = player_action_count + 1", [])?;
+    conn.execute(
+        "UPDATE beats SET progress_pct = MIN(100, progress_pct + 5) WHERE status = 'active'",
+        [],
+    )?;
+    update_blank_slate_if_needed(conn)?;
+
+    Ok(PostReplyView {
+        id: reply_id,
+        post_id,
+        author_id: player_id,
+        author_name: player_name,
+        author_handle: player_handle,
+        author_verified: true,
+        author_gender: player_gender,
+        content: clean_text,
+        game_day: clock.game_day,
+        game_time_label: clock.display_label,
+        created_at_min: clock.elapsed_minutes,
+        likes_count: 1,
+    })
+}
+
+#[tauri::command]
+pub fn toggle_like(state: State<'_, AppState>, post_id: i64) -> AppResult<bool> {
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let liked: i64 = active.conn.query_row(
+        "SELECT is_player_liked FROM posts WHERE id = ?1",
+        params![post_id],
+        |r| r.get(0),
+    )?;
+    let next = if liked == 1 { 0 } else { 1 };
+    let delta = if next == 1 { 1 } else { -1 };
+    active.conn.execute(
+        "UPDATE posts SET is_player_liked = ?1, likes_count = MAX(0, likes_count + ?2) WHERE id = ?3",
+        params![next, delta, post_id],
+    )?;
+    Ok(next == 1)
+}
+
+#[tauri::command]
+pub fn toggle_repost(state: State<'_, AppState>, post_id: i64) -> AppResult<bool> {
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let rep: i64 = active.conn.query_row(
+        "SELECT is_player_reposted FROM posts WHERE id = ?1",
+        params![post_id],
+        |r| r.get(0),
+    )?;
+    let next = if rep == 1 { 0 } else { 1 };
+    let delta = if next == 1 { 1 } else { -1 };
+    active.conn.execute(
+        "UPDATE posts SET is_player_reposted = ?1, reposts_count = MAX(0, reposts_count + ?2) WHERE id = ?3",
+        params![next, delta, post_id],
+    )?;
+    Ok(next == 1)
+}
+
+#[tauri::command]
+pub fn toggle_bookmark(state: State<'_, AppState>, post_id: i64) -> AppResult<bool> {
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let bm: i64 = active.conn.query_row(
+        "SELECT is_bookmarked FROM posts WHERE id = ?1",
+        params![post_id],
+        |r| r.get(0),
+    )?;
+    let next = if bm == 1 { 0 } else { 1 };
+    active.conn.execute(
+        "UPDATE posts SET is_bookmarked = ?1 WHERE id = ?2",
+        params![next, post_id],
+    )?;
+    Ok(next == 1)
+}
+
+#[tauri::command]
+pub fn list_dm_threads(
+    state: State<'_, AppState>,
+    search: Option<String>,
+) -> AppResult<Vec<DmThreadView>> {
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let conn = &active.conn;
+    let clock = current_clock(conn)?;
+    let player_id: String = conn.query_row(
+        "SELECT id FROM characters WHERE is_player = 1 LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let filter_lc = search.unwrap_or_default().trim().to_lowercase();
+
+    let mut rows_data = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.npc_id, c.name, c.handle, c.is_verified, c.gender_type,
+                    t.unread_count, t.last_message_min, t.last_preview, t.pending_reply_at_min,
+                    COALESCE(r.label, 'Acquaintance')
+             FROM dm_threads t
+             JOIN characters c ON c.id = t.npc_id
+             LEFT JOIN relationships r ON r.char_a_id = ?1 AND r.char_b_id = t.npc_id
+             ORDER BY t.last_message_min DESC",
+        )?;
+        let rows = stmt.query_map(params![player_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)? == 1,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, Option<i64>>(9)?,
+                r.get::<_, String>(10)?,
+            ))
+        })?;
+        for row in rows {
+            rows_data.push(row?);
+        }
+    }
+
+    let mut out = Vec::new();
+    for (id, npc_id, npc_name, npc_handle, npc_verified, npc_gender, unread, last_min, preview, pending, rel_label) in rows_data {
+        if !filter_lc.is_empty()
+            && !npc_name.to_lowercase().contains(&filter_lc)
+            && !preview.to_lowercase().contains(&filter_lc)
+        {
+            continue;
+        }
+        let avail = get_live_availability(conn, &npc_id, &clock);
+        let c_last = compute_clock(&clock.start_iso, last_min, &clock.weather);
+        let last_label = if c_last.game_day == clock.game_day {
+            c_last.short_time
+        } else {
+            format!("{} {}", c_last.weekday, c_last.short_time)
+        };
+        out.push(DmThreadView {
+            id,
+            npc_id,
+            npc_name,
+            npc_handle,
+            npc_verified,
+            npc_gender,
+            unread_count: unread,
+            last_message_min: last_min,
+            last_time_label: last_label,
+            last_preview: preview,
+            availability: avail.availability,
+            activity: avail.activity,
+            next_change_time: avail.next_change_time,
+            pending_reply_at_min: pending,
+            relationship_label: rel_label,
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn start_dm_thread(state: State<'_, AppState>, npc_id: String) -> AppResult<String> {
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let clock = current_clock(&active.conn)?;
+    let thread_id = format!("dm_{}", npc_id);
+    active.conn.execute(
+        "INSERT OR IGNORE INTO dm_threads (id, npc_id, unread_count, last_message_min, last_preview)
+         VALUES (?1,?2,0,?3,'Start a conversation')",
+        params![thread_id, npc_id, clock.elapsed_minutes],
+    )?;
+    Ok(thread_id)
+}
+
+#[tauri::command]
+pub fn get_dm_messages(state: State<'_, AppState>, thread_id: String) -> AppResult<Vec<DmMessageView>> {
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let conn = &active.conn;
+    let clock = current_clock(conn)?;
+    conn.execute("UPDATE dm_threads SET unread_count = 0 WHERE id = ?1", params![thread_id])?;
+
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.thread_id, m.sender_id, c.is_player, c.name, m.content,
+                m.delivery_state, m.game_day, m.game_time_label, m.created_at_min,
+                m.memory_saved_label, m.memory_saved_id
+         FROM dm_messages m
+         JOIN characters c ON c.id = m.sender_id
+         WHERE m.thread_id = ?1
+         ORDER BY m.id ASC",
+    )?;
+    let mut out = Vec::new();
+    let rows = stmt.query_map(params![thread_id], |r| {
+        let created_min: i64 = r.get(9)?;
+        let mc = compute_clock(&clock.start_iso, created_min, &clock.weather);
+        Ok(DmMessageView {
+            id: r.get(0)?,
+            thread_id: r.get(1)?,
+            sender_id: r.get(2)?,
+            is_player: r.get::<_, i64>(3)? == 1,
+            sender_name: r.get(4)?,
+            content: r.get(5)?,
+            delivery_state: r.get(6)?,
+            game_day: r.get(7)?,
+            game_time_label: r.get(8)?,
+            date_header: mc.date_header,
+            short_time: mc.short_time,
+            created_at_min: created_min,
+            memory_saved_label: r.get(10)?,
+            memory_saved_id: r.get(11)?,
+        })
+    })?;
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn send_dm(
+    state: State<'_, AppState>,
+    thread_id: String,
+    content: String,
+) -> AppResult<DmSendResult> {
+    let clean_text = strip_control_tokens(&content);
+    if clean_text.is_empty() {
+        return Err(AppError::Validation("Message cannot be empty.".into()));
+    }
+    let settings = state.settings.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?.clone();
+
+    // Phase 1: write player message, check schedule, prepare prompt context while holding lock
+    let (
+        story_title,
+        difficulty,
+        player_id,
+        player_name,
+        player_handle,
+        player_view,
+        npc_id,
+        npc_name,
+        npc_handle,
+        npc_gender,
+        npc_desc,
+        npc_behavior,
+        affinity,
+        trust,
+        tension,
+        romance_state,
+        rel_label,
+        clock,
+        player_msg_view,
+        memories_block,
+        first_mem_hint,
+        recent_history,
+        asleep_breakthrough,
+        delayed_note,
+    ) = {
+        let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+        let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+        let conn = &active.conn;
+
+        let old_clock = current_clock(conn)?;
+        let tick = 3 + ((clean_text.len() / 35) as i64).clamp(0, 4);
+        let clock = set_elapsed_minutes(conn, old_clock.elapsed_minutes + tick, real_unix_now())?;
+
+        let (story_title, difficulty): (String, String) = conn.query_row(
+            "SELECT title, difficulty FROM story_meta LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (player_id, player_name, player_handle, player_desc, is_blank, inferred): (
+            String, String, String, String, i64, Option<String>,
+        ) = conn.query_row(
+            "SELECT id, name, handle, description, is_blank_slate, inferred_profile FROM characters WHERE is_player = 1 LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )?;
+        let player_view = if is_blank == 1 {
+            inferred.unwrap_or_else(|| "Unknown newcomer".into())
+        } else {
+            player_desc
+        };
+
+        let npc_id: String = conn.query_row(
+            "SELECT npc_id FROM dm_threads WHERE id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        let (npc_name, npc_handle, npc_gender, npc_desc, npc_behavior): (
+            String, String, String, String, String,
+        ) = conn.query_row(
+            "SELECT name, handle, gender_type, description, behavior FROM characters WHERE id = ?1",
+            params![npc_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        let (affinity, trust, tension, romance_state, rel_label): (i64, i64, i64, String, String) = conn
+            .query_row(
+                "SELECT affinity, trust, tension, romance_state, label FROM relationships WHERE char_a_id = ?1 AND char_b_id = ?2",
+                params![player_id, npc_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap_or((10, 8, 10, "none".into(), "Acquaintance".into()));
+
+        let avail = get_live_availability(conn, &npc_id, &clock);
+        let asleep_breakthrough = avail.availability == "asleep" && (tension >= 75 || affinity >= 80);
+        let is_delayed = avail.availability == "asleep" && !asleep_breakthrough;
+
+        let delivery = if is_delayed { "delivered" } else { "read" };
+        conn.execute(
+            "INSERT INTO dm_messages (thread_id, sender_id, content, delivery_state, game_day, game_time_label, created_at_min)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![thread_id, player_id, clean_text, delivery, clock.game_day, clock.display_label, clock.elapsed_minutes],
+        )?;
+        let pmsg_id = conn.last_insert_rowid();
+
+        record_raw_event(
+            conn,
+            &clock,
+            "dm",
+            Some(&player_id),
+            "private_pair",
+            Some("DM"),
+            &serde_json::json!({ "thread_id": thread_id, "to": npc_id, "content": clean_text }).to_string(),
+        )?;
+        conn.execute("UPDATE story_meta SET player_action_count = player_action_count + 1", [])?;
+
+        let player_msg_view = DmMessageView {
+            id: pmsg_id,
+            thread_id: thread_id.clone(),
+            sender_id: player_id.clone(),
+            is_player: true,
+            sender_name: player_name.clone(),
+            content: clean_text.clone(),
+            delivery_state: delivery.to_string(),
+            game_day: clock.game_day,
+            game_time_label: clock.display_label.clone(),
+            date_header: clock.date_header.clone(),
+            short_time: clock.short_time.clone(),
+            created_at_min: clock.elapsed_minutes,
+            memory_saved_label: None,
+            memory_saved_id: None,
+        };
+
+        if is_delayed {
+            let wake_at = clock.elapsed_minutes + avail.minutes_until_free;
+            conn.execute(
+                "UPDATE dm_threads SET pending_reply_at_min = ?1, last_message_min = ?2, last_preview = ?3 WHERE id = ?4",
+                params![wake_at, clock.elapsed_minutes, clean_text, thread_id],
+            )?;
+            let note = format!("{} is asleep until {}. Use Sleep or Wait to get their reply.", npc_name, avail.next_change_time);
+            return Ok(DmSendResult {
+                player_message: player_msg_view,
+                npc_reply: None,
+                clock,
+                npc_status_note: Some(note),
+            });
+        }
+
+        let scored = retrieve_scored_memories(conn, &npc_id, &clean_text, clock.elapsed_minutes, 5)?;
+        let memories_block = format_memories_for_prompt(&scored);
+        let first_mem_hint = scored.iter().find(|m| !m.is_pinned).map(|m| m.memory_text.clone());
+
+        let mut hist_lines = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT c.name, m.content FROM dm_messages m JOIN characters c ON c.id = m.sender_id
+                 WHERE m.thread_id = ?1 ORDER BY m.id DESC LIMIT 6",
+            )?;
+            let rows = stmt.query_map(params![thread_id], |r| {
+                Ok(format!("{}: {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                hist_lines.push(r?);
+            }
+        }
+        hist_lines.reverse();
+        let recent_history = hist_lines.join("\n");
+
+        let delayed_note = if avail.availability == "busy" {
+            Some(format!("Replying during {}", avail.activity))
+        } else if asleep_breakthrough {
+            Some("Woken up by message".to_string())
+        } else {
+            None
+        };
+
+        (
+            story_title, difficulty, player_id, player_name, player_handle, player_view,
+            npc_id, npc_name, npc_handle, npc_gender, npc_desc, npc_behavior,
+            affinity, trust, tension, romance_state, rel_label, clock, player_msg_view,
+            memories_block, first_mem_hint, recent_history, asleep_breakthrough, delayed_note,
+        )
+    };
+
+    // Phase 2: run AI generation OUTSIDE the DB Mutex
+    let gen = generate_dm_reply(
+        &settings,
+        DmGenInput {
+            story_title: &story_title,
+            npc_name: &npc_name,
+            npc_handle: &npc_handle,
+            npc_gender: &npc_gender,
+            npc_desc: &npc_desc,
+            npc_behavior: &npc_behavior,
+            player_handle: &player_handle,
+            player_view: &player_view,
+            relation_label: &rel_label,
+            affinity,
+            trust,
+            difficulty: &difficulty,
+            clock: &clock,
+            memories_block: &memories_block,
+            first_memory_hint: first_mem_hint.as_deref(),
+            recent_history: &recent_history,
+            player_message: &clean_text,
+            was_asleep_breakthrough: asleep_breakthrough,
+        },
+    );
+
+    // Phase 3: commit reply, stats, private memories, and rumor check
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let conn = &active.conn;
+
+    let new_aff = (affinity + gen.affinity_delta).clamp(-100, 100);
+    let new_trust = (trust + gen.trust_delta).clamp(-100, 100);
+    let new_tension = (tension + gen.tension_delta).clamp(0, 100);
+    let new_label = derive_relationship_label(new_aff, new_trust, new_tension, &romance_state);
+
+    conn.execute(
+        "UPDATE relationships SET affinity = ?1, trust = ?2, tension = ?3, label = ?4, last_interaction_min = ?5
+         WHERE char_a_id = ?6 AND char_b_id = ?7",
+        params![new_aff, new_trust, new_tension, new_label, clock.elapsed_minutes, player_id, npc_id],
+    )?;
+    conn.execute(
+        "UPDATE characters SET aura = MIN(100.0, MAX(0.0, aura + ?1)), humor = MIN(100.0, MAX(0.0, humor + ?2)) WHERE id = ?3",
+        params![gen.aura_delta, gen.humor_delta, player_id],
+    )?;
+    conn.execute(
+        "UPDATE characters SET current_mood = ?1, last_dmed_min = ?2 WHERE id = ?3",
+        params![gen.mood, clock.elapsed_minutes, npc_id],
+    )?;
+
+    let saved_mem_id = if gen.importance >= 3 {
+        let mid = insert_memory(
+            conn,
+            NewMemory {
+                owner_char_id: &npc_id,
+                subject_char_id: Some(&player_id),
+                clock: &clock,
+                location: Some("DM"),
+                memory_kind: "episodic",
+                visibility: "private_pair",
+                confidence: 1.0,
+                importance: gen.importance,
+                emotional_salience: if gen.importance >= 6 { 0.7 } else { 0.35 },
+                is_pinned: false,
+                source_event_id: None,
+                source_type: "dm",
+                memory_text: &gen.new_memory,
+            },
+        )?;
+        // Also store symmetric copy for player's memory inspector
+        let _ = insert_memory(
+            conn,
+            NewMemory {
+                owner_char_id: &player_id,
+                subject_char_id: Some(&npc_id),
+                clock: &clock,
+                location: Some("DM"),
+                memory_kind: "episodic",
+                visibility: "private_pair",
+                confidence: 1.0,
+                importance: gen.importance,
+                emotional_salience: 0.35,
+                is_pinned: false,
+                source_event_id: None,
+                source_type: "dm",
+                memory_text: &gen.new_memory,
+            },
+        )?;
+        Some(mid)
+    } else {
+        None
+    };
+
+    let mem_saved_label = saved_mem_id.map(|_| {
+        format!("Memory saved · Day {} {} · Private", clock.game_day, clock.short_time)
+    });
+
+    conn.execute(
+        "INSERT INTO dm_messages (thread_id, sender_id, content, delivery_state, game_day, game_time_label, created_at_min, memory_saved_label, memory_saved_id)
+         VALUES (?1,?2,?3,'read',?4,?5,?6,?7,?8)",
+        params![
+            thread_id, npc_id, gen.reply, clock.game_day, clock.display_label,
+            clock.elapsed_minutes, mem_saved_label, saved_mem_id
+        ],
+    )?;
+    let npc_msg_id = conn.last_insert_rowid();
+
+    conn.execute(
+        "UPDATE dm_threads SET last_message_min = ?1, last_preview = ?2, pending_reply_at_min = NULL WHERE id = ?3",
+        params![clock.elapsed_minutes, gen.reply, thread_id],
+    )?;
+
+    let _ = maybe_leak_rumor(
+        conn,
+        &player_id,
+        &npc_id,
+        &npc_name,
+        &player_handle,
+        &clock,
+        gen.importance,
+        &difficulty,
+        &gen.new_memory,
+    )?;
+
+    conn.execute(
+        "UPDATE beats SET progress_pct = MIN(100, progress_pct + ?1) WHERE status = 'active'",
+        params![if gen.importance >= 6 { 12 } else { 5 }],
+    )?;
+    update_blank_slate_if_needed(conn)?;
+    let _ = player_name;
+
+    Ok(DmSendResult {
+        player_message: player_msg_view,
+        npc_reply: Some(DmMessageView {
+            id: npc_msg_id,
+            thread_id,
+            sender_id: npc_id,
+            is_player: false,
+            sender_name: npc_name,
+            content: gen.reply,
+            delivery_state: "read".to_string(),
+            game_day: clock.game_day,
+            game_time_label: clock.display_label.clone(),
+            date_header: clock.date_header.clone(),
+            short_time: clock.short_time.clone(),
+            created_at_min: clock.elapsed_minutes,
+            memory_saved_label: mem_saved_label,
+            memory_saved_id: saved_mem_id,
+        }),
+        clock,
+        npc_status_note: delayed_note,
+    })
+}
+
+#[tauri::command]
+pub fn list_notifications(
+    state: State<'_, AppState>,
+    filter: Option<String>,
+) -> AppResult<Vec<NotificationView>> {
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let f = filter.unwrap_or_else(|| "all".into());
+    let sql = match f.as_str() {
+        "mentions" => "SELECT id, kind, actor_names_json, target_post_id, preview_text, game_day, game_time_label, created_at_min, is_read FROM notifications WHERE kind = 'mention' ORDER BY id DESC LIMIT 60",
+        "replies" => "SELECT id, kind, actor_names_json, target_post_id, preview_text, game_day, game_time_label, created_at_min, is_read FROM notifications WHERE kind = 'reply' ORDER BY id DESC LIMIT 60",
+        "gossip" => "SELECT id, kind, actor_names_json, target_post_id, preview_text, game_day, game_time_label, created_at_min, is_read FROM notifications WHERE kind IN ('gossip','event') ORDER BY id DESC LIMIT 60",
+        _ => "SELECT id, kind, actor_names_json, target_post_id, preview_text, game_day, game_time_label, created_at_min, is_read FROM notifications ORDER BY id DESC LIMIT 60",
+    };
+    let mut stmt = active.conn.prepare(sql)?;
+    let mut out = Vec::new();
+    let rows = stmt.query_map([], |r| {
+        let actors_json: String = r.get(2)?;
+        let actor_names: Vec<String> = serde_json::from_str(&actors_json).unwrap_or_default();
+        Ok(NotificationView {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            actor_names,
+            target_post_id: r.get(3)?,
+            preview_text: r.get(4)?,
+            game_day: r.get(5)?,
+            game_time_label: r.get(6)?,
+            created_at_min: r.get(7)?,
+            is_read: r.get::<_, i64>(8)? == 1,
+        })
+    })?;
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn mark_notifications_read(state: State<'_, AppState>) -> AppResult<()> {
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    active.conn.execute("UPDATE notifications SET is_read = 1", [])?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn trigger_event(
+    state: State<'_, AppState>,
+    custom_prompt: Option<String>,
+) -> AppResult<PostView> {
+    let settings = state.settings.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?.clone();
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let conn = &active.conn;
+
+    let adv = advance_clock_and_simulate(conn, &settings, 90)?;
+    let clock = adv.clock;
+    let (story_title, player_id, player_handle): (String, String, String) = (
+        conn.query_row("SELECT title FROM story_meta LIMIT 1", [], |r| r.get(0))?,
+        conn.query_row("SELECT id FROM characters WHERE is_player = 1 LIMIT 1", [], |r| r.get(0))?,
+        conn.query_row("SELECT handle FROM characters WHERE is_player = 1 LIMIT 1", [], |r| r.get(0))?,
+    );
+    let (nid, name, handle, gender, behavior, followers, aura): (
+        String, String, String, String, String, i64, f64,
+    ) = conn.query_row(
+        "SELECT id, name, handle, gender_type, behavior, followers, aura FROM characters WHERE is_player = 0 ORDER BY last_posted_min ASC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+    )?;
+
+    let clean_topic = custom_prompt.as_deref().map(strip_control_tokens).filter(|s| !s.is_empty());
+    let (content, mood, _) = generate_social_post(
+        &settings,
+        &story_title,
+        &name,
+        &handle,
+        &gender,
+        &behavior,
+        &player_handle,
+        &clock,
+        clock.elapsed_minutes + 31,
+        clean_topic.as_deref(),
+    );
+    let (likes, reposts) = compute_post_engagement(followers, aura, "drama", clock.elapsed_minutes + 11);
+    conn.execute(
+        "INSERT INTO posts (author_id, content, mood, topic_tag, target_char_id, game_day, game_time_label, created_at_min, likes_count, reposts_count, is_gossip_post)
+         VALUES (?1,?2,?3,'event',?4,?5,?6,?7,?8,?9,1)",
+        params![nid, content, mood, player_id, clock.game_day, clock.display_label, clock.elapsed_minutes, likes, reposts],
+    )?;
+    conn.execute(
+        "UPDATE characters SET last_posted_min = ?1 WHERE id = ?2",
+        params![clock.elapsed_minutes, nid],
+    )?;
+    let actors = serde_json::to_string(&vec![name])?;
+    conn.execute(
+        "INSERT INTO notifications (kind, actor_names_json, preview_text, game_day, game_time_label, created_at_min, is_read)
+         VALUES ('event', ?1, ?2, ?3, ?4, ?5, 0)",
+        params![actors, content, clock.game_day, clock.display_label, clock.elapsed_minutes],
+    )?;
+    conn.execute(
+        "INSERT INTO story_recap (beat_id, game_day, game_time_label, created_at_min, bullet_text)
+         VALUES ((SELECT current_beat_id FROM story_meta LIMIT 1), ?1, ?2, ?3, ?4)",
+        params![clock.game_day, clock.display_label, clock.elapsed_minutes, content],
+    )?;
+    conn.execute(
+        "UPDATE beats SET progress_pct = MIN(100, progress_pct + 18) WHERE status = 'active'",
+        [],
+    )?;
+
+    // Auto advance beat when progress reaches 100
+    let active_beat: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM beats WHERE status = 'active' AND progress_pct >= 100 LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(bid) = active_beat {
+        let next_exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM beats WHERE id = ?1",
+            params![bid + 1],
+            |r| r.get(0),
+        )?;
+        if next_exists > 0 {
+            conn.execute("UPDATE beats SET status = 'completed' WHERE id = ?1", params![bid])?;
+            conn.execute(
+                "UPDATE beats SET status = 'active', unlocked_at_min = ?1 WHERE id = ?2",
+                params![clock.elapsed_minutes, bid + 1],
+            )?;
+            conn.execute("UPDATE story_meta SET current_beat_id = ?1", params![bid + 1])?;
+        }
+    }
+
+    let posts = query_posts(conn, None, 1)?;
+    posts.into_iter().next().ok_or_else(|| AppError::NotFound("Event post missing".into()))
+}

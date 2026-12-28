@@ -1,0 +1,32 @@
+name: Desktop & Core Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install frontend deps & build
+        run: |
+          npm install
+          npm run build
+
+      - name: Install Linux deps for Tauri check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo test (core engine, clock, memory, FTS5)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib

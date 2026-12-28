@@ -1,0 +1,71 @@
+pub mod ai;
+pub mod commands;
+pub mod db;
+pub mod error;
+pub mod models;
+pub mod sim;
+pub mod state;
+
+use tauri::Manager;
+
+use state::AppState;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .expect("failed to resolve app_data_dir");
+            let app_state = AppState::new(data_dir).expect("failed to init AppState");
+            app.manage(app_state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::stories::list_stories,
+            commands::stories::create_story,
+            commands::stories::load_story,
+            commands::stories::delete_story,
+            commands::stories::seed_starter_pack,
+            commands::social::get_feed,
+            commands::social::create_post,
+            commands::social::reply_post,
+            commands::social::toggle_like,
+            commands::social::toggle_repost,
+            commands::social::toggle_bookmark,
+            commands::social::list_dm_threads,
+            commands::social::start_dm_thread,
+            commands::social::get_dm_messages,
+            commands::social::send_dm,
+            commands::social::list_notifications,
+            commands::social::mark_notifications_read,
+            commands::social::trigger_event,
+            commands::clock::get_clock,
+            commands::clock::advance_time,
+            commands::clock::sleep_to_morning,
+            commands::profile::list_characters,
+            commands::profile::get_profile,
+            commands::profile::update_profile,
+            commands::profile::set_difficulty,
+            commands::profile::get_arc_state,
+            commands::profile::get_all_beats,
+            commands::profile::get_activity_log,
+            commands::memory::inspect_character_memory,
+            commands::memory::pin_memory,
+            commands::memory::edit_memory,
+            commands::memory::delete_memory,
+            commands::checkpoints::list_checkpoints,
+            commands::checkpoints::create_checkpoint,
+            commands::checkpoints::restore_checkpoint,
+            commands::checkpoints::undo_last_turn,
+            commands::packs::export_statuspack_base64,
+            commands::packs::import_statuspack_base64,
+            commands::settings::get_engine_settings,
+            commands::settings::save_engine_settings,
+            commands::settings::get_model_status,
+            commands::settings::test_local_http,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Status Local");
+}

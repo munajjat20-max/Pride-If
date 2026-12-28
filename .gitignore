@@ -1,0 +1,15 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+*.apk
+*.aab
+*.keystore
+*.jks
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+.DS_Store
+Thumbs.db

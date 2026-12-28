@@ -1,0 +1,600 @@
+use std::fs;
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use tauri::State;
+use uuid::Uuid;
+
+use crate::db::memory::{insert_memory, record_raw_event, NewMemory};
+use crate::db::open_story_db;
+use crate::db::sanitize::{clean_handle, slugify_handle};
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    CharacterDraft, CreateStoryPayload, PlayerDraft, StorySummary,
+};
+use crate::sim::clock::{compute_clock, current_clock, real_unix_now, roll_weather};
+use crate::sim::director::seed_opening_posts;
+use crate::sim::schedules::seed_routine_for_character;
+use crate::sim::stats::starting_relation_values;
+use crate::state::{ActiveStory, AppState};
+
+pub fn read_story_summary(conn: &Connection, story_id: &str) -> AppResult<StorySummary> {
+    let (title, description, genre, difficulty, start_iso, elapsed, weather, current_beat_id, updated_at): (
+        String, String, String, String, String, i64, String, i64, i64,
+    ) = conn.query_row(
+        "SELECT title, description, genre, difficulty, start_iso, elapsed_minutes, weather, current_beat_id, updated_at_real
+         FROM story_meta LIMIT 1",
+        [],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        },
+    )?;
+
+    let beat_title: String = conn
+        .query_row(
+            "SELECT title FROM beats WHERE id = ?1",
+            params![current_beat_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "Opening".to_string());
+
+    let npc_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM characters WHERE is_player = 0",
+        [],
+        |r| r.get(0),
+    )?;
+
+    let (player_name, player_handle, player_desc, is_blank_int): (String, String, String, i64) =
+        conn.query_row(
+            "SELECT name, handle, description, is_blank_slate FROM characters WHERE is_player = 1 LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+
+    let unread_dms: i64 = conn
+        .query_row("SELECT COALESCE(SUM(unread_count), 0) FROM dm_threads", [], |r| r.get(0))
+        .unwrap_or(0);
+    let unread_notifications: i64 = conn
+        .query_row("SELECT COUNT(*) FROM notifications WHERE is_read = 0", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    let clock = compute_clock(&start_iso, elapsed, &weather);
+    let tagline = if is_blank_int == 1 {
+        "Blank slate — reputation evolves from play".to_string()
+    } else if player_desc.trim().is_empty() {
+        description.chars().take(68).collect()
+    } else {
+        player_desc.chars().take(68).collect()
+    };
+
+    Ok(StorySummary {
+        id: story_id.to_string(),
+        title,
+        description,
+        genre,
+        difficulty,
+        current_beat_id,
+        current_beat_title: beat_title,
+        npc_count,
+        player_name,
+        player_handle,
+        player_tagline: tagline,
+        is_blank_slate: is_blank_int == 1,
+        clock,
+        unread_dms,
+        unread_notifications,
+        updated_at_real: updated_at,
+    })
+}
+
+pub fn initialize_story_db(
+    db_path: &Path,
+    story_id: &str,
+    payload: &CreateStoryPayload,
+) -> AppResult<Connection> {
+    if payload.title.trim().is_empty() {
+        return Err(AppError::Validation("Story title is required.".into()));
+    }
+    if payload.characters.is_empty() {
+        return Err(AppError::Validation("Add at least one character.".into()));
+    }
+    let conn = open_story_db(db_path)?;
+    let now_real = real_unix_now();
+    let start_iso = if payload.start_iso.trim().is_empty() {
+        "2026-09-07T07:30:00".to_string()
+    } else if payload.start_iso.len() == 16 {
+        format!("{}:00", payload.start_iso)
+    } else {
+        payload.start_iso.clone()
+    };
+    let weather = roll_weather(1);
+    let clock = compute_clock(&start_iso, 0, weather);
+
+    conn.execute(
+        "INSERT INTO story_meta (
+            id, title, description, genre, difficulty, start_iso,
+            elapsed_minutes, current_beat_id, weather, player_action_count,
+            last_consolidation_day, created_at_real, updated_at_real
+        ) VALUES (?1,?2,?3,?4,?5,?6,0,1,?7,0,0,?8,?8)",
+        params![
+            story_id,
+            payload.title.trim(),
+            payload.description.trim(),
+            payload.genre.trim(),
+            if payload.difficulty.is_empty() { "Standard" } else { payload.difficulty.as_str() },
+            start_iso,
+            weather,
+            now_real
+        ],
+    )?;
+
+    let mut used_handles: Vec<String> = Vec::new();
+    let player_id = "player".to_string();
+    let player_name = if payload.player.is_blank_slate || payload.player.name.trim().is_empty() {
+        "You".to_string()
+    } else {
+        payload.player.name.trim().to_string()
+    };
+    let player_handle = if payload.player.handle.trim().is_empty() {
+        slugify_handle(
+            if payload.player.is_blank_slate { "newcomer" } else { &player_name },
+            &used_handles,
+        )
+    } else {
+        clean_handle(&payload.player.handle)
+    };
+    used_handles.push(player_handle.clone());
+
+    let player_gender = if payload.player.gender_type.trim().is_empty() {
+        "Unspecified".to_string()
+    } else {
+        payload.player.gender_type.trim().to_string()
+    };
+
+    conn.execute(
+        "INSERT INTO characters (
+            id, is_player, is_blank_slate, name, handle, gender_type,
+            description, behavior, inferred_profile, is_verified,
+            aura, humor, drama, followers, routine_preset, current_mood, current_location
+        ) VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,1,18.0,14.0,10.0,?9,'Always Online','neutral','Here')",
+        params![
+            player_id,
+            if payload.player.is_blank_slate { 1 } else { 0 },
+            player_name,
+            player_handle,
+            player_gender,
+            if payload.player.is_blank_slate { "" } else { payload.player.description.trim() },
+            if payload.player.is_blank_slate { "" } else { payload.player.behavior.trim() },
+            if payload.player.is_blank_slate { Some("Unknown newcomer — play to shape how everyone views you.") } else { None },
+            payload.player.starting_followers.max(50),
+        ],
+    )?;
+
+    let mut first_npc_id = None;
+    let mut first_npc_name = None;
+
+    for (idx, c) in payload.characters.iter().enumerate() {
+        if c.name.trim().is_empty() {
+            continue;
+        }
+        let cid = format!("npc_{}", idx + 1);
+        let handle = if c.handle.trim().is_empty() {
+            slugify_handle(c.name.trim(), &used_handles)
+        } else {
+            let h = clean_handle(&c.handle);
+            if used_handles.iter().any(|u| u.eq_ignore_ascii_case(&h)) {
+                slugify_handle(&h, &used_handles)
+            } else {
+                h
+            }
+        };
+        used_handles.push(handle.clone());
+        let gender = if c.gender_type.trim().is_empty() {
+            "Unspecified"
+        } else {
+            c.gender_type.trim()
+        };
+        let routine = if c.routine_preset.trim().is_empty() {
+            "Student"
+        } else {
+            c.routine_preset.trim()
+        };
+        let followers = 450 + (idx as i64 + 1) * 920;
+
+        conn.execute(
+            "INSERT INTO characters (
+                id, is_player, is_blank_slate, name, handle, gender_type,
+                description, behavior, secret_fact, is_verified,
+                aura, humor, drama, followers, routine_preset, current_mood, current_location
+            ) VALUES (?1,0,0,?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,'neutral','Campus')",
+            params![
+                cid,
+                c.name.trim(),
+                handle,
+                gender,
+                c.description.trim(),
+                c.behavior.trim(),
+                c.secret_fact.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                28.0 + (idx as f64) * 6.5,
+                22.0 + ((idx % 3) as f64) * 7.0,
+                18.0 + (idx as f64) * 8.0,
+                followers,
+                routine
+            ],
+        )?;
+        seed_routine_for_character(&conn, &cid, routine)?;
+
+        let (aff, trust, tension, romance) = starting_relation_values(&c.starting_relation);
+        let rel_label = if c.starting_relation.trim().is_empty() {
+            "Acquaintance"
+        } else {
+            c.starting_relation.trim()
+        };
+        conn.execute(
+            "INSERT INTO relationships (char_a_id, char_b_id, affinity, trust, tension, label, romance_state, last_interaction_min)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,0)",
+            params![player_id, cid, aff, trust, tension, rel_label, romance],
+        )?;
+
+        // Layer 1 pinned core memory for this NPC
+        let core_mem = format!(
+            "{} ({}) — {}. Behavior: {}.",
+            c.name.trim(),
+            gender,
+            c.description.trim(),
+            c.behavior.trim()
+        );
+        insert_memory(
+            &conn,
+            NewMemory {
+                owner_char_id: &cid,
+                subject_char_id: Some(&cid),
+                clock: &clock,
+                location: Some("Origin"),
+                memory_kind: "pinned",
+                visibility: "private_pair",
+                confidence: 1.0,
+                importance: 10,
+                emotional_salience: 0.4,
+                is_pinned: true,
+                source_event_id: None,
+                source_type: "event",
+                memory_text: &core_mem,
+            },
+        )?;
+
+        if !payload.player.is_blank_slate && !payload.player.description.trim().is_empty() {
+            insert_memory(
+                &conn,
+                NewMemory {
+                    owner_char_id: &cid,
+                    subject_char_id: Some(&player_id),
+                    clock: &clock,
+                    location: Some("Reputation"),
+                    memory_kind: "pinned",
+                    visibility: "public",
+                    confidence: 0.9,
+                    importance: 8,
+                    emotional_salience: 0.5,
+                    is_pinned: true,
+                    source_event_id: None,
+                    source_type: "event",
+                    memory_text: &format!(
+                        "First impression of @{}: {}",
+                        player_handle,
+                        payload.player.description.trim()
+                    ),
+                },
+            )?;
+        }
+
+        if first_npc_id.is_none() {
+            first_npc_id = Some(cid);
+            first_npc_name = Some(c.name.trim().to_string());
+        }
+    }
+
+    // Seed 3 story beats & alternate path
+    let npc_ref = first_npc_name.unwrap_or_else(|| "your rival".to_string());
+    let beats_data = [
+        (
+            1i64,
+            "First Bell",
+            format!("Everyone at {} is watching your opening move before the first schedule block wraps up.", payload.title.trim()),
+            format!("Build rapport or spark tension with {} in DMs or on the timeline.", npc_ref),
+            "active",
+            Some(format!("Side with {} before the rumor hits", npc_ref)),
+        ),
+        (
+            2i64,
+            "Whispers on the Feed",
+            "Screenshots and rumors start circulating. Private alliances get tested in public threads.".to_string(),
+            "Decide whether to keep things quiet or call someone out publicly.".to_string(),
+            "locked",
+            Some("Leak a private truth to flip the feed".to_string()),
+        ),
+        (
+            3i64,
+            "After Hours",
+            "The story reaches its turning point once night settles and everyone shows where they really stand.".to_string(),
+            "Lock in your standing and resolve the main conflict.".to_string(),
+            "locked",
+            None,
+        ),
+    ];
+
+    for (id, title, blurb, obj, status, alt_label) in beats_data {
+        conn.execute(
+            "INSERT INTO beats (id, title, blurb, objective_text, progress_pct, status, unlocked_at_min)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![id, title, blurb, obj, if id == 1 { 15 } else { 0 }, status, if id == 1 { Some(0i64) } else { None::<i64> }],
+        )?;
+        if let Some(lbl) = alt_label {
+            conn.execute(
+                "INSERT INTO beat_paths (beat_id, label, condition_hint, target_beat_id, is_taken)
+                 VALUES (?1,?2,'Build tension above 50 or trigger a late-night event',?3,0)",
+                params![id, lbl, id + 1],
+            )?;
+        }
+    }
+
+    // Seed first scheduled event
+    let participants = serde_json::to_string(
+        &first_npc_id.iter().cloned().collect::<Vec<_>>(),
+    )?;
+    conn.execute(
+        "INSERT INTO scheduled_events (title, description, location, trigger_at_min, participants_json, is_fired)
+         VALUES (?1,?2,'Main Courtyard',510,?3,0)",
+        params![
+            format!("{} Meetup", payload.title.trim()),
+            format!("Everyone crosses paths after the first rush — {} will be there.", npc_ref),
+            participants
+        ],
+    )?;
+
+    conn.execute(
+        "INSERT INTO story_recap (beat_id, game_day, game_time_label, created_at_min, bullet_text)
+         VALUES (1,?1,?2,0,?3)",
+        params![
+            clock.game_day,
+            clock.display_label,
+            format!("Story started — {}.", payload.title.trim())
+        ],
+    )?;
+
+    record_raw_event(
+        &conn,
+        &clock,
+        "scene",
+        Some(&player_id),
+        "public",
+        Some("Origin"),
+        &serde_json::json!({ "title": payload.title, "event": "story_created" }).to_string(),
+    )?;
+
+    seed_opening_posts(&conn, &clock, &player_id, &player_handle)?;
+    Ok(conn)
+}
+
+#[tauri::command]
+pub fn list_stories(state: State<'_, AppState>) -> AppResult<Vec<StorySummary>> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&state.stories_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let db_path = path.join("story.db");
+            if !db_path.exists() {
+                continue;
+            }
+            let Some(id) = path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
+                continue;
+            };
+            if let Ok(conn) = open_story_db(&db_path) {
+                if let Ok(summary) = read_story_summary(&conn, &id) {
+                    out.push(summary);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.updated_at_real.cmp(&a.updated_at_real));
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn create_story(
+    state: State<'_, AppState>,
+    payload: CreateStoryPayload,
+) -> AppResult<StorySummary> {
+    let story_id = Uuid::new_v4().to_string();
+    let db_path = state.story_db_path(&story_id);
+    let conn = initialize_story_db(&db_path, &story_id, &payload)?;
+    let summary = read_story_summary(&conn, &story_id)?;
+    let mut guard = state.active.lock().map_err(|_| AppError::Engine("State lock poisoned".into()))?;
+    *guard = Some(ActiveStory {
+        story_id,
+        db_path,
+        conn,
+    });
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn load_story(state: State<'_, AppState>, story_id: String) -> AppResult<StorySummary> {
+    let db_path = state.story_db_path(&story_id);
+    if !db_path.exists() {
+        return Err(AppError::NotFound(format!("Story '{}' not found.", story_id)));
+    }
+    let conn = open_story_db(&db_path)?;
+    let _clock = current_clock(&conn)?;
+    let summary = read_story_summary(&conn, &story_id)?;
+    let mut guard = state.active.lock().map_err(|_| AppError::Engine("State lock poisoned".into()))?;
+    *guard = Some(ActiveStory {
+        story_id,
+        db_path,
+        conn,
+    });
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn delete_story(state: State<'_, AppState>, story_id: String) -> AppResult<()> {
+    {
+        let mut guard = state.active.lock().map_err(|_| AppError::Engine("State lock poisoned".into()))?;
+        if guard.as_ref().map(|a| a.story_id.as_str()) == Some(story_id.as_str()) {
+            *guard = None;
+        }
+    }
+    let dir = state.story_dir(&story_id);
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn seed_starter_pack(
+    state: State<'_, AppState>,
+    pack_id: String,
+) -> AppResult<StorySummary> {
+    let payload = match pack_id.as_str() {
+        "shadow_academy" => CreateStoryPayload {
+            title: "Shadow Academy".into(),
+            description: "Secret houses, late-night library deals, and old rivalries at a secluded gothic boarding school.".into(),
+            genre: "Dark Fantasy".into(),
+            start_iso: "2026-10-12T18:15:00".into(),
+            difficulty: "Standard".into(),
+            auto_beats: true,
+            characters: vec![
+                CharacterDraft {
+                    name: "Rowan Vale".into(),
+                    handle: "rowanv".into(),
+                    gender_type: "Non-binary".into(),
+                    description: "Top archivist, keeps banned scrolls hidden behind polite smiles.".into(),
+                    behavior: "Measured, witty, guarded about motives, texts at midnight.".into(),
+                    starting_relation: "Acquaintance".into(),
+                    routine_preset: "Night Owl".into(),
+                    secret_fact: Some("Knows who stole the founder's ring.".into()),
+                },
+                CharacterDraft {
+                    name: "Caspian Rook".into(),
+                    handle: "caspianr".into(),
+                    gender_type: "Male".into(),
+                    description: "Head prefect from an old legacy house, fierce rival to outsiders.".into(),
+                    behavior: "Sharp, dry sarcasm in public, surprisingly fair in private.".into(),
+                    starting_relation: "Rival".into(),
+                    routine_preset: "Student".into(),
+                    secret_fact: None,
+                },
+                CharacterDraft {
+                    name: "Mina Vance".into(),
+                    handle: "minav".into(),
+                    gender_type: "Female".into(),
+                    description: "Runs the campus rumor bulletin and hears everything first.".into(),
+                    behavior: "Warm, teasing, fast typer, loves bold moves.".into(),
+                    starting_relation: "Friend".into(),
+                    routine_preset: "Always Online".into(),
+                    secret_fact: None,
+                },
+            ],
+            player: PlayerDraft {
+                is_blank_slate: true,
+                name: String::new(),
+                handle: String::new(),
+                gender_type: "Unspecified".into(),
+                behavior: String::new(),
+                description: String::new(),
+                starting_followers: 180,
+            },
+        },
+        _ => CreateStoryPayload {
+            title: "Westbridge High".into(),
+            description: "Rivalries, late-night texts, and team drama at Westbridge High.".into(),
+            genre: "School".into(),
+            start_iso: "2026-09-07T07:30:00".into(),
+            difficulty: "Standard".into(),
+            auto_beats: true,
+            characters: vec![
+                CharacterDraft {
+                    name: "Lia Zhang".into(),
+                    handle: "liaz".into(),
+                    gender_type: "Female".into(),
+                    description: "Varsity captain, guarded, popular, takes practice seriously.".into(),
+                    behavior: "Dry humor in public, fiercely loyal in DMs, hates being ignored.".into(),
+                    starting_relation: "Acquaintance".into(),
+                    routine_preset: "Athlete".into(),
+                    secret_fact: Some("Thinking about transferring next semester.".into()),
+                },
+                CharacterDraft {
+                    name: "Jared Alexander".into(),
+                    handle: "jareda".into(),
+                    gender_type: "Male".into(),
+                    description: "Loud star player used to running the hallway and winning arguments.".into(),
+                    behavior: "Competitive, petty on the timeline, respects people who stand their ground.".into(),
+                    starting_relation: "Rival".into(),
+                    routine_preset: "Athlete".into(),
+                    secret_fact: None,
+                },
+                CharacterDraft {
+                    name: "Eden Mccroy".into(),
+                    handle: "edenm".into(),
+                    gender_type: "Female".into(),
+                    description: "Always knows where the drama is before anyone else posts.".into(),
+                    behavior: "Expressive, chaotic energy, loyal if you keep her in the loop.".into(),
+                    starting_relation: "Friend".into(),
+                    routine_preset: "Night Owl".into(),
+                    secret_fact: None,
+                },
+                CharacterDraft {
+                    name: "Enzo".into(),
+                    handle: "enzok".into(),
+                    gender_type: "Male".into(),
+                    description: "Quiet artist who sits near the back and notices every small detail.".into(),
+                    behavior: "Calm, blunt, zero tolerance for fake energy.".into(),
+                    starting_relation: "Stranger".into(),
+                    routine_preset: "Student".into(),
+                    secret_fact: None,
+                },
+            ],
+            player: PlayerDraft {
+                is_blank_slate: false,
+                name: "Jace".into(),
+                handle: "JaceHale".into(),
+                gender_type: "Male".into(),
+                behavior: "Calm, sharp, observant, flirty when challenged".into(),
+                description: "New transfer student, rumored trouble, hard to rattle".into(),
+                starting_followers: 6500,
+            },
+        },
+    };
+    let story_id = Uuid::new_v4().to_string();
+    let db_path = state.story_db_path(&story_id);
+    let conn = initialize_story_db(&db_path, &story_id, &payload)?;
+    let summary = read_story_summary(&conn, &story_id)?;
+    let mut guard = state.active.lock().map_err(|_| AppError::Engine("State lock poisoned".into()))?;
+    *guard = Some(ActiveStory {
+        story_id,
+        db_path,
+        conn,
+    });
+    Ok(summary)
+}
+
+#[allow(dead_code)]
+fn _keep_optional_ext(c: &Connection) -> AppResult<Option<String>> {
+    c.query_row("SELECT id FROM story_meta LIMIT 1", [], |r| r.get(0))
+        .optional()
+        .map_err(AppError::from)
+}

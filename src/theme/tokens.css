@@ -1,0 +1,18 @@
+:root {
+  --bg-canvas: #101010;
+  --bg-surface: #181B22;
+  --bg-elevated: #222630;
+  --border-hairline: #262626;
+  --text-primary: #F3F5F7;
+  --text-muted: #8A8F98;
+  --accent-blue: #2F80ED;
+  --accent-blue-hover: #3B82F6;
+  --badge-verified: #3898EC;
+  --accent-humor: #FACC15;
+  --accent-aura: #84CC16;
+  --status-online: #22C55E;
+  --status-busy: #F59E0B;
+  --status-asleep: #64748B;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}
