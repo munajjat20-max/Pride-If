@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { Clock, Copy, Flag, GitBranch, Lightbulb, X } from "lucide-react";
+import { Clock, Copy, FileText, Flag, GitBranch, Lightbulb, X } from "lucide-react";
 import { api } from "../api";
 import { CheckpointSheet } from "../components/CheckpointSheet";
-import type { ArcStateView, ImageEngineStatus } from "../types";
+import type { ArcStateView, ImageEngineStatus, LivingStoryDocs } from "../types";
 
 export function ArcProgressScreen({
   onReloadStory,
@@ -16,7 +16,21 @@ export function ArcProgressScreen({
   const [showAltPaths, setShowAltPaths] = useState(false);
   const [showCheckpoints, setShowCheckpoints] = useState(false);
   const [showCinematic, setShowCinematic] = useState(false);
+  const [docs, setDocs] = useState<LivingStoryDocs | null>(null);
+  const [showDocs, setShowDocs] = useState(false);
+  const [activeDocTab, setActiveDocTab] = useState<string>("mainstory.md");
   const [copied, setCopied] = useState(false);
+
+  const openLivingDocs = async () => {
+    try {
+      const loaded = await api.getLivingStoryDocs();
+      setDocs(loaded);
+      setActiveDocTab("mainstory.md");
+      setShowDocs(true);
+    } catch {
+      // Ignore if story unavailable
+    }
+  };
 
   const load = async () => {
     const [a, img] = await Promise.all([api.getArcState(), api.getImageEngineStatus()]);
@@ -62,7 +76,18 @@ export function ArcProgressScreen({
         </div>
       </header>
 
-      <div className="scroll-area flex-1 space-y-5 px-4 pb-8">
+      <div className="scroll-area flex-1 space-y-5 px-4 pb-28">
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={openLivingDocs}
+            className="flex items-center gap-1.5 rounded-full border border-[#262626] bg-[#181B22] px-3 py-1.5 text-[11px] font-semibold text-[#D1D5DB] active:scale-95"
+          >
+            <FileText className="h-3.5 w-3.5 text-[#60A5FA]" />
+            Inspect Living Files (.md)
+          </button>
+        </div>
+
         {showHint && (
           <div className="flex items-center justify-between rounded-xl border border-[#2F80ED]/60 bg-[#2F80ED]/10 px-3.5 py-2.5 text-xs text-[#E5E7EB]">
             <div className="flex items-center gap-2">
@@ -288,6 +313,51 @@ export function ArcProgressScreen({
             {imgStatus && (
               <p className="mt-3 text-[11px] text-[#9CA3AF]">{imgStatus.note}</p>
             )}
+          </div>
+        </div>
+      )}
+
+      {showDocs && docs && (
+        <div
+          className="fixed inset-0 z-50 flex items-end bg-black/75"
+          onClick={() => setShowDocs(false)}
+        >
+          <div
+            className="flex max-h-[82vh] w-full flex-col rounded-t-3xl border-t border-[#262626] bg-[#14171D]"
+            style={{ paddingBottom: "calc(16px + var(--safe-bottom))" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#262626] px-4 py-3">
+              <h3 className="text-sm font-bold text-[#F3F5F7]">Living Story Files</h3>
+              <button onClick={() => setShowDocs(false)} className="text-[#8A8F98]">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="flex gap-1.5 overflow-x-auto border-b border-[#262626] px-4 py-2">
+              {["mainstory.md", "relationships.md", ...docs.character_files.map((c) => c.name)].map(
+                (tabName) => (
+                  <button
+                    key={tabName}
+                    type="button"
+                    onClick={() => setActiveDocTab(tabName)}
+                    className={`shrink-0 rounded-full px-3 py-1 text-[11px] font-medium ${
+                      activeDocTab === tabName
+                        ? "bg-[#2F80ED] text-white"
+                        : "border border-[#262626] bg-[#101010] text-[#9CA3AF]"
+                    }`}
+                  >
+                    {tabName}
+                  </button>
+                )
+              )}
+            </div>
+            <pre className="scroll-area flex-1 whitespace-pre-wrap break-words px-4 py-3 font-mono text-[11px] leading-relaxed text-[#D1D5DB]">
+              {activeDocTab === "mainstory.md"
+                ? docs.mainstory_md
+                : activeDocTab === "relationships.md"
+                ? docs.relationships_md
+                : docs.character_files.find((c) => c.name === activeDocTab)?.content ?? ""}
+            </pre>
           </div>
         </div>
       )}

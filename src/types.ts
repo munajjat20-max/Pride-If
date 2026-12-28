@@ -428,3 +428,14 @@ export interface ProposeEventResult {
   fired_now: boolean;
   engine_source: string;
 }
+
+export interface LivingCharacterDoc {
+  name: string;
+  content: string;
+}
+
+export interface LivingStoryDocs {
+  mainstory_md: string;
+  relationships_md: string;
+  character_files: LivingCharacterDoc[];
+}

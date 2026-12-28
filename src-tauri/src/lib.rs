@@ -55,6 +55,7 @@ pub fn run() {
             commands::profile::get_arc_state,
             commands::profile::get_all_beats,
             commands::profile::get_activity_log,
+            commands::profile::get_living_story_docs,
             commands::memory::inspect_character_memory,
             commands::memory::pin_memory,
             commands::memory::edit_memory,

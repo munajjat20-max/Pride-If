@@ -16,6 +16,7 @@ import type {
   EngineSettings,
   GeneratedCastMember,
   ImageEngineStatus,
+  LivingStoryDocs,
   MemoryItemView,
   ModelStatus,
   PickedModelResult,
@@ -73,6 +74,7 @@ export const api = {
   getArcState: () => invoke<ArcStateView>("get_arc_state"),
   getAllBeats: () => invoke<BeatView[]>("get_all_beats"),
   getActivityLog: () => invoke<ActivityLogItem[]>("get_activity_log"),
+  getLivingStoryDocs: () => invoke<LivingStoryDocs>("get_living_story_docs"),
 
   inspectMemory: (charId: string, filter = "all") =>
     invoke<MemoryItemView[]>("inspect_character_memory", { charId, filter }),

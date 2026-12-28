@@ -336,3 +336,55 @@ pub fn get_activity_log(state: State<'_, AppState>) -> AppResult<Vec<ActivityLog
     }
     Ok(out)
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LivingCharacterDoc {
+    pub name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LivingStoryDocs {
+    pub mainstory_md: String,
+    pub relationships_md: String,
+    pub character_files: Vec<LivingCharacterDoc>,
+}
+
+#[tauri::command]
+pub fn get_living_story_docs(state: State<'_, AppState>) -> AppResult<LivingStoryDocs> {
+    let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
+    let dir = state.story_dir(&active.story_id);
+    // Ensure files are freshly synced before displaying
+    let _ = crate::db::markdown_sync::sync_story_markdown(&active.conn, &dir);
+
+    let mainstory_md = std::fs::read_to_string(dir.join("mainstory.md"))
+        .unwrap_or_else(|_| "(mainstory.md not generated yet)".to_string());
+    let relationships_md = std::fs::read_to_string(dir.join("relationships.md"))
+        .unwrap_or_else(|_| "(relationships.md not generated yet)".to_string());
+
+    let mut character_files = Vec::new();
+    let chars_dir = dir.join("characters");
+    if let Ok(entries) = std::fs::read_dir(&chars_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        character_files.push(LivingCharacterDoc {
+                            name: name.to_string(),
+                            content,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    character_files.sort_by(|a, b| a.name.cmp(&b.name));
+
+    Ok(LivingStoryDocs {
+        mainstory_md,
+        relationships_md,
+        character_files,
+    })
+}
