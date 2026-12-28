@@ -111,8 +111,8 @@ pub fn offline_generate_dm_reply(
         (r.to_string(), 4, 2, 5, 1.1, 0.9, "flirty", 5)
     } else if memory_recall.is_some() {
         (
-            "wait yeah, i was still thinking about that earlier. you actually mean it?".to_string(),
-            2, 1, 2, 0.4, 0.2, "neutral", 3
+            "got it. still keeping an eye on how things play out today — don't vanish on me.".to_string(),
+            2, 1, 1, 0.4, 0.2, "neutral", 2
         )
     } else {
         (

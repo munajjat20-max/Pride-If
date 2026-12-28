@@ -381,7 +381,12 @@ pub fn run_advance_time_inner(
             params![gen.mood, clock.elapsed_minutes, job.npc_id],
         )?;
 
-        let saved_mem_id = if gen.importance >= 4 && !gen.new_memory.trim().is_empty() {
+        let trimmed_mem = gen.new_memory.trim();
+        let mem_lc = trimmed_mem.to_ascii_lowercase();
+        let is_bad_mem = trimmed_mem.is_empty()
+            || mem_lc.contains("player's text")
+            || mem_lc.contains("exchanged private messages");
+        let saved_mem_id = if gen.importance >= 4 && !is_bad_mem {
             let mid = insert_memory(
                 conn,
                 NewMemory {

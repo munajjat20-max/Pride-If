@@ -119,6 +119,14 @@ pub fn sync_story_markdown(conn: &Connection, story_dir: &Path) -> AppResult<()>
     );
     atomic_write(&story_dir.join("mainstory.md"), &mainstory)?;
 
+    // Daily snapshot for rollback / drift recovery (Part 4.1 & 4.7)
+    let snap_path = story_dir
+        .join("snapshots")
+        .join(format!("day_{:02}_mainstory.md", clock.game_day));
+    if !snap_path.exists() {
+        let _ = atomic_write(&snap_path, &mainstory);
+    }
+
     // 2. relationships.md (strictly directional one-way edges per Part 5.2)
     let mut edge_rows = String::new();
     {
@@ -186,7 +194,7 @@ pub fn sync_story_markdown(conn: &Connection, story_dir: &Path) -> AppResult<()>
         {
             let mut stmt = conn.prepare(
                 "SELECT game_time_label, visibility, memory_text
-                 FROM memories
+                 FROM character_memories
                  WHERE owner_char_id = ?1 AND superseded_by_id IS NULL
                  ORDER BY is_pinned DESC, id DESC LIMIT 10",
             )?;
@@ -214,4 +222,46 @@ pub fn sync_story_markdown(conn: &Connection, story_dir: &Path) -> AppResult<()>
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::schema::SCHEMA_SQL;
+
+    #[test]
+    fn sync_writes_mainstory_relationships_characters_and_snapshot() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO story_meta (id, title, description, genre, difficulty, start_iso, elapsed_minutes, current_beat_id, weather, created_at_real, updated_at_real)
+             VALUES ('s1', 'Test Story', 'Premise', 'Drama', 'Standard', '2026-09-07T07:30:00', 0, 1, 'Clear', 0, 0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO characters (id, is_player, is_blank_slate, name, handle, gender_type)
+             VALUES ('p', 1, 0, 'Player', 'player', 'Male'), ('m', 0, 0, 'Maya Lin', 'mayalin', 'Female')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO relationships (char_a_id, char_b_id, affinity, trust, tension, label)
+             VALUES ('p', 'm', 40, 35, 10, 'Friend')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO character_memories (owner_char_id, subject_char_id, game_day, game_iso_stamp, game_time_label, created_at_min, last_recalled_min, memory_kind, visibility, confidence, importance, emotional_salience, is_pinned, source_type, memory_text)
+             VALUES ('m', 'p', 1, '2026-09-07T07:30:00', 'Day 1 · 07:30', 0, 0, 'episodic', 'private_pair', 1.0, 6, 0.5, 0, 'dm', 'Player promised to show up on time.')",
+            [],
+        ).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("pride_if_md_test_{}", uuid::Uuid::new_v4()));
+        sync_story_markdown(&conn, &dir).unwrap();
+
+        assert!(dir.join("mainstory.md").exists());
+        assert!(dir.join("relationships.md").exists());
+        assert!(dir.join("snapshots").join("day_01_mainstory.md").exists());
+        let char_md = fs::read_to_string(dir.join("characters").join("Maya_Lin.md")).unwrap();
+        assert!(char_md.contains("Player promised to show up on time."));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

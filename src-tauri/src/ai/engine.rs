@@ -91,6 +91,16 @@ pub struct ArcEvalOutput {
     pub meta: GenMeta,
 }
 
+fn has_meta_leak(text: &str) -> bool {
+    let lc = text.to_ascii_lowercase();
+    lc.contains("player's text")
+        || lc.contains("relationships.md")
+        || lc.contains("mainstory.md")
+        || lc.contains("should_save_memory")
+        || lc.contains("memory saved")
+        || lc.contains("as an ai")
+}
+
 fn dispatch_llm(
     settings: &EngineSettings,
     system_prompt: &str,
@@ -284,15 +294,9 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
                 }
             }
             // Part 5.2 / 3.7: filter meta-leaks in Rust instead of listing banned words in prompt
-            let leak_lc = cleaned.to_ascii_lowercase();
-            let has_meta_leak = leak_lc.contains("player's text")
-                || leak_lc.contains("relationships.md")
-                || leak_lc.contains("mainstory.md")
-                || leak_lc.contains("should_save_memory")
-                || leak_lc.contains("memory saved")
-                || leak_lc.contains("as an ai");
+            let leaked = has_meta_leak(&cleaned);
 
-            if !cleaned.is_empty() && !has_meta_leak {
+            if !cleaned.is_empty() && !leaked {
                 // Pass 2: lightweight categorical label evaluation (much more reliable on 1B–4B)
                 let (mut aff, mut trust, mut tension, mut mood, mut imp, mut new_mem) =
                     (1i64, 1i64, 0i64, "neutral".to_string(), 2i64, String::new());
@@ -363,6 +367,65 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
                     },
                 };
             }
+
+            let err_msg = if leaked {
+                "Embedded GGUF output rejected by meta-leak guard"
+            } else {
+                "Embedded GGUF returned empty reply after stripping"
+            };
+            let (reply, aff, trust, tension, aura, humor, mood, imp, mem) = offline_generate_dm_reply(
+                input.npc_name,
+                input.npc_behavior,
+                input.player_message,
+                input.relation_label,
+                input.affinity,
+                input.clock,
+                input.first_memory_hint,
+                input.was_asleep_breakthrough,
+            );
+            return DmGenOutput {
+                reply,
+                affinity_delta: (aff as f64 * mult).round() as i64,
+                trust_delta: (trust as f64 * mult).round() as i64,
+                tension_delta: tension,
+                aura_delta: aura,
+                humor_delta: humor,
+                mood,
+                importance: imp,
+                new_memory: mem,
+                meta: GenMeta {
+                    source: "embedded_gguf_fallback".to_string(),
+                    latency_ms: latency,
+                    error: Some(err_msg.to_string()),
+                },
+            };
+        } else if let Err(e) = res {
+            let (reply, aff, trust, tension, aura, humor, mood, imp, mem) = offline_generate_dm_reply(
+                input.npc_name,
+                input.npc_behavior,
+                input.player_message,
+                input.relation_label,
+                input.affinity,
+                input.clock,
+                input.first_memory_hint,
+                input.was_asleep_breakthrough,
+            );
+            return DmGenOutput {
+                reply,
+                affinity_delta: (aff as f64 * mult).round() as i64,
+                trust_delta: (trust as f64 * mult).round() as i64,
+                tension_delta: tension,
+                aura_delta: aura,
+                humor_delta: humor,
+                mood,
+                importance: imp,
+                new_memory: mem,
+                meta: GenMeta {
+                    source: "embedded_gguf_fallback".to_string(),
+                    latency_ms: latency,
+                    error: Some(e),
+                },
+            };
         }
     }
 
@@ -396,10 +459,22 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
                             .get("reply")
                             .and_then(|v| v.as_str())
                             .map(|s| truncate_chars(s, 440))
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty() && !has_meta_leak(s))
                         {
                             let raw_aff = obj.get("affinity_delta").and_then(|v| v.as_i64()).unwrap_or(1);
                             let raw_trust = obj.get("trust_delta").and_then(|v| v.as_i64()).unwrap_or(1);
+                            let raw_mem = obj
+                                .get("new_memory")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            let clean_mem = if has_meta_leak(raw_mem)
+                                || raw_mem.to_ascii_lowercase().contains("exchanged private messages")
+                            {
+                                String::new()
+                            } else {
+                                truncate_chars(raw_mem, 180)
+                            };
                             return DmGenOutput {
                                 reply: reply_text,
                                 affinity_delta: (clamp_i64(raw_aff, -15, 15) as f64 * mult).round() as i64,
@@ -409,12 +484,7 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
                                 humor_delta: clamp_f64(obj.get("humor_delta").and_then(|v| v.as_f64()).unwrap_or(0.2), -5.0, 5.0),
                                 mood: normalize_mood(obj.get("mood").and_then(|v| v.as_str()).unwrap_or("neutral")),
                                 importance: clamp_i64(obj.get("importance").and_then(|v| v.as_i64()).unwrap_or(4), 1, 10),
-                                new_memory: truncate_chars(
-                                    obj.get("new_memory")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("Player and NPC exchanged private messages."),
-                                    180,
-                                ),
+                                new_memory: clean_mem,
                                 meta: GenMeta { source, latency_ms: latency, error: None },
                             };
                         }
@@ -422,7 +492,7 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
                     let cleaned = strip_think_blocks(&raw)
                         .trim_matches(|c: char| c == '`' || c.is_whitespace())
                         .to_string();
-                    if !cleaned.is_empty() && !cleaned.starts_with('{') && raw_text_fallback.is_none() {
+                    if !cleaned.is_empty() && !cleaned.starts_with('{') && !has_meta_leak(&cleaned) && raw_text_fallback.is_none() {
                         raw_text_fallback = Some((truncate_chars(&cleaned, 440), source, latency));
                     }
                     last_err = Some("Model returned non-JSON or missing 'reply' key".to_string());
@@ -901,6 +971,8 @@ fn call_local_http(
         ],
         "max_tokens": max_tokens,
         "temperature": temperature,
+        "repeat_penalty": if temperature <= 0.3 { 1.0 } else { 1.10 },
+        "stop": ["<end_of_turn>", "<|im_end|>"],
         "chat_template_kwargs": { "enable_thinking": false }
     });
 

@@ -148,19 +148,52 @@ struct JsonStopTracker {
 
 std::string apply_model_template(
     const llama_model* model,
+    const std::string& loaded_path,
     const std::vector<std::string>& roles,
     const std::vector<std::string>& contents
 ) {
-    std::vector<llama_chat_message> msgs;
-    msgs.reserve(roles.size());
-    for (size_t i = 0; i < roles.size(); ++i) {
-        msgs.push_back(llama_chat_message{ roles[i].c_str(), contents[i].c_str() });
+    // Detect Gemma-style models so system prompts fold safely into the first user turn
+    // (Gemma 3 uses <start_of_turn>user / <start_of_turn>model with no dedicated system role).
+    const char* tmpl = llama_model_chat_template(model, nullptr);
+    const std::string tmpl_str = (tmpl && tmpl[0] != '\0') ? std::string(tmpl) : std::string();
+    std::string path_lc = loaded_path;
+    std::transform(path_lc.begin(), path_lc.end(), path_lc.begin(), ::tolower);
+    const bool is_gemma =
+        tmpl_str.find("<start_of_turn>") != std::string::npos ||
+        path_lc.find("gemma") != std::string::npos;
+
+    std::vector<std::string> eff_roles;
+    std::vector<std::string> eff_contents;
+    if (is_gemma && !roles.empty() && roles[0] == "system") {
+        std::string sys_text = contents[0];
+        for (size_t i = 1; i < roles.size(); ++i) {
+            if (i == 1 && roles[i] == "user") {
+                eff_roles.push_back("user");
+                eff_contents.push_back(sys_text + "\n\n" + contents[i]);
+                sys_text.clear();
+            } else {
+                eff_roles.push_back(roles[i]);
+                eff_contents.push_back(contents[i]);
+            }
+        }
+        if (!sys_text.empty()) {
+            eff_roles.insert(eff_roles.begin(), "user");
+            eff_contents.insert(eff_contents.begin(), sys_text);
+        }
+    } else {
+        eff_roles = roles;
+        eff_contents = contents;
     }
 
-    const char* tmpl = llama_model_chat_template(model, nullptr);
-    if (tmpl && tmpl[0] != '\0') {
+    std::vector<llama_chat_message> msgs;
+    msgs.reserve(eff_roles.size());
+    for (size_t i = 0; i < eff_roles.size(); ++i) {
+        msgs.push_back(llama_chat_message{ eff_roles[i].c_str(), eff_contents[i].c_str() });
+    }
+
+    if (!tmpl_str.empty()) {
         int alloc = 512;
-        for (const auto& c : contents) alloc += static_cast<int>(c.size()) * 2 + 64;
+        for (const auto& c : eff_contents) alloc += static_cast<int>(c.size()) * 2 + 64;
         std::vector<char> buf(alloc);
         int32_t res = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), true, buf.data(), static_cast<int32_t>(buf.size()));
         if (res > static_cast<int32_t>(buf.size())) {
@@ -170,8 +203,8 @@ std::string apply_model_template(
         if (res > 0) {
             std::string formatted(buf.data(), res);
             // If Qwen3 thinking template didn't suppress think, keep empty think block only for Qwen3 ChatML
-            if (std::string(tmpl).find("<|im_start|>") != std::string::npos &&
-                std::string(tmpl).find("<think>") != std::string::npos &&
+            if (tmpl_str.find("<|im_start|>") != std::string::npos &&
+                tmpl_str.find("<think>") != std::string::npos &&
                 formatted.find("<think>") == std::string::npos) {
                 formatted += "<think>\n\n</think>\n";
             }
@@ -179,12 +212,20 @@ std::string apply_model_template(
         }
     }
 
-    // Universal ChatML fallback if GGUF has no embedded chat template
+    // Fallback templates when GGUF has no embedded chat template
     std::string out;
-    for (size_t i = 0; i < roles.size(); ++i) {
-        out += "<|im_start|>" + roles[i] + "\n" + contents[i] + "<|im_end|>\n";
+    if (is_gemma) {
+        for (size_t i = 0; i < eff_roles.size(); ++i) {
+            const std::string role = (eff_roles[i] == "assistant") ? "model" : "user";
+            out += "<start_of_turn>" + role + "\n" + eff_contents[i] + "<end_of_turn>\n";
+        }
+        out += "<start_of_turn>model\n";
+    } else {
+        for (size_t i = 0; i < eff_roles.size(); ++i) {
+            out += "<|im_start|>" + eff_roles[i] + "\n" + eff_contents[i] + "<|im_end|>\n";
+        }
+        out += "<|im_start|>assistant\n";
     }
-    out += "<|im_start|>assistant\n";
     return out;
 }
 
@@ -205,6 +246,8 @@ std::string run_generation_locked(
     g_cancel.store(false);
     const auto t_start = std::chrono::steady_clock::now();
 
+    // Avoid duplicating <bos> if the formatted template already prepends it
+    const bool add_bos = (prompt.rfind("<bos>", 0) != 0);
     const int n_prompt_cap = static_cast<int>(prompt.size()) + 32;
     std::vector<llama_token> tokens(n_prompt_cap);
     int n_tokens = llama_tokenize(
@@ -213,7 +256,7 @@ std::string run_generation_locked(
         static_cast<int32_t>(prompt.size()),
         tokens.data(),
         static_cast<int32_t>(tokens.size()),
-        true,
+        add_bos,
         true
     );
     if (n_tokens < 0) {
@@ -224,7 +267,7 @@ std::string run_generation_locked(
             static_cast<int32_t>(prompt.size()),
             tokens.data(),
             static_cast<int32_t>(tokens.size()),
-            true,
+            add_bos,
             true
         );
     }
@@ -288,9 +331,13 @@ std::string run_generation_locked(
 
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
+    // Use repeat_penalty 1.0 for JSON passes (Pass 2 / Story) so keys are never penalized;
+    // mild 1.10 for chat replies (Pass 1).
+    const float rep_penalty = json_stop_mode ? 1.0f : 1.10f;
+    const float freq_penalty = json_stop_mode ? 0.0f : 0.05f;
     llama_sampler_chain_add(
         smpl,
-        llama_sampler_init_penalties(llama_vocab_n_tokens(slot.vocab), 64, 1.15f, 0.05f, 0.05f)
+        llama_sampler_init_penalties(llama_vocab_n_tokens(slot.vocab), 64, rep_penalty, freq_penalty, freq_penalty)
     );
     if (temperature <= 0.01f) {
         llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
@@ -310,11 +357,13 @@ std::string run_generation_locked(
     int gen_count = 0;
     auto t_first_tok = t_prefill_end;
 
+    const char* stop_reason = "max_tokens";
     for (int step = 0; step < max_gen; ++step) {
-        if (g_cancel.load()) break;
+        if (g_cancel.load()) { stop_reason = "cancelled"; break; }
         const llama_token tok = llama_sampler_sample(smpl, slot.ctx, -1);
         if (step == 0) t_first_tok = std::chrono::steady_clock::now();
         if (llama_vocab_is_eog(slot.vocab, tok)) {
+            stop_reason = "eog";
             break;
         }
         const int n = llama_token_to_piece(slot.vocab, tok, buf, sizeof(buf), 0, true);
@@ -324,19 +373,23 @@ std::string run_generation_locked(
             const size_t stop_im = output.find("<|im_end|>");
             if (stop_im != std::string::npos) {
                 output.erase(stop_im);
+                stop_reason = "im_end";
                 break;
             }
             const size_t stop_eot = output.find("<|eot_id|>");
             if (stop_eot != std::string::npos) {
                 output.erase(stop_eot);
+                stop_reason = "eot_id";
                 break;
             }
             const size_t stop_gemma = output.find("<end_of_turn>");
             if (stop_gemma != std::string::npos) {
                 output.erase(stop_gemma);
+                stop_reason = "end_of_turn";
                 break;
             }
             if (json_stop.feed(buf, n)) {
+                stop_reason = "json_complete";
                 break;
             }
         }
@@ -347,9 +400,14 @@ std::string run_generation_locked(
         llama_batch next_batch = llama_batch_get_one(&next_tok, 1);
         if (llama_decode(slot.ctx, next_batch) != 0) {
             LOGE("Decode step failed at %d", step);
+            stop_reason = "decode_error";
             break;
         }
     }
+
+    const std::string preview = output.substr(0, std::min<size_t>(output.size(), 120));
+    LOGI("Gen done: prompt=%d cached=%d gen=%d json=%d stop=%s raw=\"%s\"",
+         n_tokens, common_len, gen_count, json_stop_mode ? 1 : 0, stop_reason, preview.c_str());
 
     const auto t_end = std::chrono::steady_clock::now();
     llama_sampler_free(smpl);
@@ -527,7 +585,7 @@ Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeGenerateChatSlot(
         env->DeleteLocalRef(c);
     }
 
-    const std::string prompt = apply_model_template(slot.model, roles, contents);
+    const std::string prompt = apply_model_template(slot.model, slot.loaded_path, roles, contents);
     const std::string out = run_generation_locked(slot, prompt, max_tokens, temperature, json_stop_mode == JNI_TRUE);
     return std_to_jstring(env, out);
 }
@@ -571,7 +629,7 @@ Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeBenchmarkSlot(
         "You are a concise, natural friend texting back.",
         "Hey! Tell me a short story about walking through a neon city after rain in three sentences."
     };
-    const std::string prompt = apply_model_template(slot.model, roles, contents);
+    const std::string prompt = apply_model_template(slot.model, slot.loaded_path, roles, contents);
 
     double ttft_ms = 0.0, prefill_tps = 0.0, decode_tps = 0.0;
     const int n_gen = gen_tokens > 8 ? gen_tokens : 64;
