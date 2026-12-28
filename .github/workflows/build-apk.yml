@@ -203,6 +203,9 @@ jobs:
             echo "Enabling GGML_VULKAN using $GLSLC_BIN + isolated Vulkan-Hpp headers"
             mkdir -p build-vk-headers
             cp -r /usr/include/vulkan build-vk-headers/vulkan
+            if [ -d "/usr/include/vk_video" ]; then
+              cp -r /usr/include/vk_video build-vk-headers/vk_video
+            fi
             VULKAN_FLAGS="-DGGML_VULKAN=ON -DVulkan_GLSLC_EXECUTABLE=$GLSLC_BIN"
             VK_INC_FLAG="-isystem $PWD/build-vk-headers"
           else
