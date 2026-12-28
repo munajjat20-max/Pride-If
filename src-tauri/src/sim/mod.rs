@@ -1,4 +1,5 @@
 pub mod arcs;
+pub mod beat_deck;
 pub mod clock;
 pub mod consolidation;
 pub mod director;

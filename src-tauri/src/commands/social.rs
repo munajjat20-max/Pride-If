@@ -1127,6 +1127,8 @@ pub fn send_dm(
         trigger_alt,
     )?;
 
+    let _ = crate::db::markdown_sync::sync_story_markdown(conn, &state.story_dir(&story_id));
+
     Ok(DmSendResult {
         player_message: player_msg_view,
         npc_reply: Some(DmMessageView {
@@ -1575,6 +1577,8 @@ pub fn propose_user_event(
             let _ = npc_name;
         }
     }
+
+    let _ = crate::db::markdown_sync::sync_story_markdown(conn, &state.story_dir(&active.story_id));
 
     Ok(ProposeEventResult {
         verdict: eval.verdict,

@@ -381,7 +381,7 @@ pub fn run_advance_time_inner(
             params![gen.mood, clock.elapsed_minutes, job.npc_id],
         )?;
 
-        let saved_mem_id = if gen.importance >= 3 {
+        let saved_mem_id = if gen.importance >= 4 && !gen.new_memory.trim().is_empty() {
             let mid = insert_memory(
                 conn,
                 NewMemory {
@@ -495,6 +495,43 @@ pub fn run_advance_time_inner(
         )?;
         new_posts = 1;
     }
+
+    // Keep the condition-driven beat deck flowing if no pending scripted event remains
+    let pending_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM scheduled_events WHERE is_fired = 0", [], |r| r.get(0))
+        .unwrap_or(0);
+    if pending_count == 0 {
+        if let Ok((npc_id, npc_name)) = conn.query_row::<(String, String), _, _>(
+            "SELECT id, name FROM characters WHERE is_player = 0 ORDER BY RANDOM() LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            let (aff, tension): (i64, i64) = conn
+                .query_row(
+                    "SELECT affinity, tension FROM relationships WHERE char_b_id = ?1 LIMIT 1",
+                    params![npc_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((10, 20));
+            if let Some((bt, bd, loc)) = crate::sim::beat_deck::pick_next_beat(
+                &clock,
+                tension,
+                aff,
+                &npc_name,
+                clock.elapsed_minutes as usize,
+            ) {
+                let trig = clock.elapsed_minutes + 180;
+                let participants = serde_json::to_string(&vec![npc_id]).unwrap_or_else(|_| "[]".into());
+                let _ = conn.execute(
+                    "INSERT INTO scheduled_events (title, description, location, trigger_at_min, participants_json, is_fired)
+                     VALUES (?1,?2,?3,?4,?5,0)",
+                    params![bt, bd, loc, trig, participants],
+                );
+            }
+        }
+    }
+
+    let _ = crate::db::markdown_sync::sync_story_markdown(conn, &state.story_dir(&active.story_id));
 
     Ok(TimeAdvanceResult {
         clock,

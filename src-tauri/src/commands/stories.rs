@@ -522,6 +522,7 @@ pub fn create_story(
         Some(&ten_day_script),
     )?;
     let summary = read_story_summary(&conn, &story_id)?;
+    let _ = crate::db::markdown_sync::sync_story_markdown(&conn, &state.story_dir(&story_id));
     let mut guard = state
         .active
         .lock()
@@ -543,6 +544,7 @@ pub fn load_story(state: State<'_, AppState>, story_id: String) -> AppResult<Sto
     let conn = open_story_db(&db_path)?;
     let _clock = current_clock(&conn)?;
     let summary = read_story_summary(&conn, &story_id)?;
+    let _ = crate::db::markdown_sync::sync_story_markdown(&conn, &state.story_dir(&story_id));
     let mut guard = state
         .active
         .lock()
@@ -693,6 +695,7 @@ pub fn seed_starter_pack(
     let _ = fs::create_dir_all(state.story_assets_dir(&story_id));
     let conn = initialize_story_db(&db_path, &story_id, &payload, None, None)?;
     let summary = read_story_summary(&conn, &story_id)?;
+    let _ = crate::db::markdown_sync::sync_story_markdown(&conn, &state.story_dir(&story_id));
     let mut guard = state
         .active
         .lock()
