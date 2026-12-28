@@ -1,4 +1,4 @@
-﻿name: Build Android APK
+name: Build Android APK
 
 on:
   push:
@@ -95,7 +95,7 @@ jobs:
 
       - name: Initialize Tauri Android project
         run: |
-          if [ ! -d "src-tauri/gen/android" ]; then
+          if [ ! -f "src-tauri/gen/android/app/build.gradle.kts" ]; then
             npx tauri android init --ci --skip-targets-install
           fi
 
