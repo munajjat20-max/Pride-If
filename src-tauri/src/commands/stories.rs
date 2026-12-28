@@ -665,3 +665,23 @@ pub fn seed_starter_pack(
     });
     Ok(summary)
 }
+
+#[tauri::command]
+pub fn generate_story_cast(
+    state: State<'_, AppState>,
+    title: String,
+    description: String,
+    genre: String,
+    count: usize,
+) -> AppResult<Vec<crate::ai::engine::GeneratedCastMember>> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?
+        .clone();
+    let (cast, meta) = crate::ai::engine::generate_cast(&settings, &title, &description, &genre, count);
+    if let Ok(mut coord) = state.coordinator.lock() {
+        coord.record_call(&meta.source, meta.latency_ms, meta.error);
+    }
+    Ok(cast)
+}

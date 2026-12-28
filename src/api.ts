@@ -12,9 +12,11 @@ import type {
   DmSendResult,
   DmThreadView,
   EngineSettings,
+  GeneratedCastMember,
   ImageEngineStatus,
   MemoryItemView,
   ModelStatus,
+  PickedModelResult,
   NotificationView,
   PostActionResult,
   PostView,
@@ -30,6 +32,8 @@ export const api = {
   loadStory: (storyId: string) => invoke<StorySummary>("load_story", { storyId }),
   deleteStory: (storyId: string) => invoke<void>("delete_story", { storyId }),
   seedStarterPack: (packId: string) => invoke<StorySummary>("seed_starter_pack", { packId }),
+  generateStoryCast: (title: string, description: string, genre: string, count: number) =>
+    invoke<GeneratedCastMember[]>("generate_story_cast", { title, description, genre, count }),
 
   getFeed: (limit = 40) => invoke<PostView[]>("get_feed", { limit }),
   createPost: (content: string, topicTag?: string) =>
@@ -94,6 +98,9 @@ export const api = {
   scanLocalModels: (customDir?: string) =>
     invoke<DiscoveredModelFile[]>("scan_local_models", { customDir }),
   getImageEngineStatus: () => invoke<ImageEngineStatus>("get_image_engine_status"),
+  pickGgufModel: () => invoke<PickedModelResult>("pick_gguf_model"),
+  loadEmbeddedGguf: () => invoke<ModelStatus>("load_embedded_gguf"),
+  unloadEmbeddedGguf: () => invoke<ModelStatus>("unload_embedded_gguf"),
 };
 
 export function formatCount(n: number): string {

@@ -7,7 +7,6 @@ use crate::ai::grammars::{
     SOCIAL_POST_GBNF,
 };
 use crate::ai::local_gguf;
-use crate::ai::qwen_template::build_qwen3_non_thinking_prompt;
 use crate::ai::validate::{
     clamp_f64, clamp_i64, extract_json_object, extract_json_value, normalize_mood,
     strip_think_blocks, truncate_chars,
@@ -109,11 +108,10 @@ fn dispatch_llm(
             (res, "local_http".to_string(), Some(ms))
         }
         "embedded_gguf" => {
-            let prompt = build_qwen3_non_thinking_prompt(system_prompt, user_prompt);
             let res = local_gguf::generate_with_embedded_gguf(
                 settings,
                 system_prompt,
-                &prompt,
+                user_prompt,
                 gbnf,
                 max_tokens,
             );
@@ -362,7 +360,7 @@ pub fn generate_post_reply(
         );
         let (res, source, latency) =
             dispatch_llm(settings, &sys, &usr, POST_REPLY_GBNF, 150, None);
-        if let Ok(raw) = res {
+        if let Ok(ref raw) = res {
             if let Some(obj) = extract_json_object(&raw) {
                 if let Some(rep) = obj
                     .get("reply")
@@ -421,8 +419,8 @@ pub fn generate_story_beats(
             cast_names.join(", ")
         );
         let (res, _, _) = dispatch_llm(settings, sys, &usr, "", 460, Some(0.6));
-        if let Ok(raw) = res {
-            if let Some(Value::Array(arr)) = extract_json_value(&raw) {
+        if let Ok(ref raw) = res {
+            if let Some(Value::Array(arr)) = extract_json_value(raw) {
                 let parsed: Vec<GeneratedBeat> = arr
                     .iter()
                     .take(4)
@@ -500,7 +498,7 @@ pub fn evaluate_arc_progress(
             beat_title, objective, latest_summary
         );
         let (res, source, latency) = dispatch_llm(settings, sys, &usr, ARC_EVAL_GBNF, 120, Some(0.25));
-        if let Ok(raw) = res {
+        if let Ok(ref raw) = res {
             if let Some(obj) = extract_json_object(&raw) {
                 let d = clamp_i64(obj.get("delta_progress").and_then(|v| v.as_i64()).unwrap_or(default_delta), 0, 35);
                 let recap = obj
@@ -536,7 +534,7 @@ pub fn generate_day_reflection(
         let sys = "Summarize what changed in this character's perspective over the day in ONE concise sentence. Return ONLY JSON: {\"summary\":\"...\",\"importance\":5..9}.";
         let usr = format!("Character: {}. Day {}. Moments:\n- {}", npc_name, day, highlights.join("\n- "));
         let (res, _, _) = dispatch_llm(settings, sys, &usr, REFLECTION_GBNF, 120, Some(0.3));
-        if let Ok(raw) = res {
+        if let Ok(ref raw) = res {
             if let Some(obj) = extract_json_object(&raw) {
                 if let Some(s) = obj
                     .get("summary")
@@ -565,7 +563,7 @@ pub fn generate_blank_slate_profile(
         let sys = "Infer a 1-2 sentence reputation describing how other characters view this newcomer based ONLY on their actions. Return ONLY JSON: {\"inferred_profile\":\"...\"}.";
         let usr = format!("Actions:\n- {}", recent_actions.join("\n- "));
         let (res, _, _) = dispatch_llm(settings, sys, &usr, BLANK_SLATE_GBNF, 120, Some(0.35));
-        if let Ok(raw) = res {
+        if let Ok(ref raw) = res {
             if let Some(obj) = extract_json_object(&raw) {
                 if let Some(s) = obj
                     .get("inferred_profile")
@@ -624,7 +622,7 @@ pub fn test_http_endpoint(settings: &EngineSettings) -> Result<(String, u64), St
     let raw = call_local_http(settings, "Respond briefly with OK.", "Ping", 12, 0.1)?;
     let ms = start.elapsed().as_millis() as u64;
     let clean = strip_think_blocks(&raw);
-    Ok((format!("Connected ({} ms) — replied: {}", ms, truncate_chars(&clean, 60)), ms))
+    Ok((format!("Connected ({} ms) â€” replied: {}", ms, truncate_chars(&clean, 60)), ms))
 }
 
 fn call_local_http(
@@ -696,4 +694,272 @@ fn send_http_json(
         .as_str()
         .map(|s| s.to_string())
         .ok_or_else(|| (None, "Missing choices[0].message.content".to_string()))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GeneratedCastMember {
+    pub name: String,
+    pub handle: String,
+    pub gender_type: String,
+    pub description: String,
+    pub behavior: String,
+    pub starting_relation: String,
+    pub routine_preset: String,
+    pub social_standing: String,
+    pub secret_fact: Option<String>,
+}
+
+pub fn generate_cast(
+    settings: &EngineSettings,
+    story_title: &str,
+    story_description: &str,
+    genre: &str,
+    count: usize,
+) -> (Vec<GeneratedCastMember>, GenMeta) {
+    let target = count.clamp(1, 12);
+
+    if settings.mode == "local_http" || settings.mode == "embedded_gguf" {
+        let system_prompt = "You are a character designer for an interactive social narrative simulator. Respond ONLY as a JSON array of character objects. Every object must have keys: name, handle (lowercase alphanumeric/underscore, no @), gender_type (Male|Female|Non-binary|or custom string), description (1 short vivid bio sentence), behavior (personality, texting style, flaws), starting_relation (Stranger|Acquaintance|Friend|Best Friend|Rival|Crush|Ex), routine_preset (Student|Night Owl|Athlete|Early Bird|Always Online), social_standing (Low-key|Rising|Well-known|Popular|Influencer|Outsider|Inner Circle), secret_fact (short hidden detail or empty string). Make every character distinct.";
+        let user_prompt = format!(
+            "Story title: {}\nGenre: {}\nPremise: {}\nGenerate exactly {} unique NPCs with diverse genders, personalities, descriptions, and social standings.",
+            if story_title.trim().is_empty() { "Untitled Story" } else { story_title.trim() },
+            genre.trim(),
+            if story_description.trim().is_empty() { "Social drama, friendships, rumors, and late-night texts." } else { story_description.trim() },
+            target
+        );
+        let (res, attempted, latency) =
+            dispatch_llm(settings, system_prompt, &user_prompt, "root ::= .*", 700, Some(0.85));
+        if let Ok(ref raw) = res {
+            if let Some(Value::Array(arr)) = extract_json_value(raw) {
+                let mut seen_handles = std::collections::HashSet::new();
+                let mut out = Vec::new();
+                for item in arr.into_iter().take(target) {
+                    let name = truncate_chars(item["name"].as_str().unwrap_or(""), 40);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let raw_handle = item["handle"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim_start_matches('@')
+                        .to_ascii_lowercase()
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect::<String>();
+                    let mut handle = if raw_handle.is_empty() {
+                        name.to_ascii_lowercase()
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .take(14)
+                            .collect::<String>()
+                    } else {
+                        truncate_chars(&raw_handle, 20)
+                    };
+                    if handle.is_empty() {
+                        handle = format!("npc{}", out.len() + 1);
+                    }
+                    if !seen_handles.insert(handle.clone()) {
+                        handle = format!("{}{}", handle, out.len() + 1);
+                        seen_handles.insert(handle.clone());
+                    }
+
+                    let gender_type = truncate_chars(item["gender_type"].as_str().unwrap_or("Non-binary"), 28);
+                    let description = truncate_chars(item["description"].as_str().unwrap_or(""), 160);
+                    let behavior = truncate_chars(item["behavior"].as_str().unwrap_or(""), 160);
+                    let starting_relation = normalize_relation(item["starting_relation"].as_str().unwrap_or("Acquaintance"));
+                    let routine_preset = normalize_routine(item["routine_preset"].as_str().unwrap_or("Always Online"));
+                    let social_standing = truncate_chars(item["social_standing"].as_str().unwrap_or("Well-known"), 28);
+                    let secret_raw = truncate_chars(item["secret_fact"].as_str().unwrap_or(""), 140);
+                    let secret_fact = if secret_raw.is_empty() { None } else { Some(secret_raw) };
+
+                    out.push(GeneratedCastMember {
+                        name,
+                        handle,
+                        gender_type: if gender_type.is_empty() { "Non-binary".into() } else { gender_type },
+                        description,
+                        behavior,
+                        starting_relation,
+                        routine_preset,
+                        social_standing: if social_standing.is_empty() { "Well-known".into() } else { social_standing },
+                        secret_fact,
+                    });
+                }
+                if !out.is_empty() {
+                    if out.len() < target {
+                        let extras = offline_generate_cast(genre, target - out.len(), out.len());
+                        out.extend(extras);
+                    }
+                    return (
+                        out,
+                        GenMeta {
+                            source: attempted,
+                            latency_ms: latency,
+                            error: None,
+                        },
+                    );
+                }
+            }
+        }
+        let fallback_err = res.err().or_else(|| Some("Could not parse cast JSON array".into()));
+        let cast = offline_generate_cast(genre, target, 0);
+        return (
+            cast,
+            GenMeta {
+                source: if attempted == "local_http" { "http_fallback".into() } else { "offline_sim".into() },
+                latency_ms: latency,
+                error: fallback_err,
+            },
+        );
+    }
+
+    (
+        offline_generate_cast(genre, target, 0),
+        GenMeta {
+            source: "offline_sim".into(),
+            latency_ms: None,
+            error: None,
+        },
+    )
+}
+
+fn normalize_relation(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stranger" => "Stranger",
+        "friend" => "Friend",
+        "best friend" | "bestfriend" => "Best Friend",
+        "rival" | "enemy" => "Rival",
+        "crush" => "Crush",
+        "ex" => "Ex",
+        _ => "Acquaintance",
+    }
+    .to_string()
+}
+
+fn normalize_routine(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "student" => "Student",
+        "night owl" | "nightowl" => "Night Owl",
+        "athlete" => "Athlete",
+        "early bird" | "earlybird" => "Early Bird",
+        _ => "Always Online",
+    }
+    .to_string()
+}
+
+fn offline_generate_cast(genre: &str, count: usize, seed_offset: usize) -> Vec<GeneratedCastMember> {
+    let pool: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
+        (
+            "Maya Lin", "mayalin", "Female", "Popular",
+            "Student council VP who seems to know every rumor before it hits the feed.",
+            "Polished and strategic in public, sharper and unfiltered in late-night DMs.",
+            "Acquaintance", "Early Bird",
+            "She leaked last semester's group chat screenshot to protect a friend.",
+        ),
+        (
+            "Devon Brooks", "dbrooks", "Male", "Rising",
+            "Transfer photographer with a camera always strapped around his neck.",
+            "Observant, dryly funny, hates fake politeness, loyal once you earn trust.",
+            "Friend", "Night Owl",
+            "He is leaving town after finals unless someone gives him a reason to stay.",
+        ),
+        (
+            "Sora Takahashi", "sorat", "Non-binary", "Influencer",
+            "Late-night playlist curator and campus micro-influencer with receipts on everyone.",
+            "Teasing, chaotic on the timeline, surprisingly soft one-on-one.",
+            "Stranger", "Always Online",
+            "Runs an anonymous gossip account nobody has traced back yet.",
+        ),
+        (
+            "Caleb Mercer", "calebm", "Male", "Elite",
+            "Varsity captain raised in old money who hates losing control of the room.",
+            "Blunt, proud, territorial in public, secretly anxious about living up to family.",
+            "Rival", "Athlete",
+            "Failed an important tryout check and bribed no one—just hid the letter.",
+        ),
+        (
+            "Nadia Al-Mansoor", "nadia_m", "Female", "Well-known",
+            "Debate lead and sharp observer who reads subtext faster than anyone else.",
+            "Calm, witty, allergic to excuses, remembers every promise you make.",
+            "Acquaintance", "Student",
+            "Already suspects two people in the circle are lying about Friday night.",
+        ),
+        (
+            "Theo Vance", "theov", "Male", "Outsider",
+            "Garage guitarist who skips half the parties and somehow still steals attention.",
+            "Detached at first, deadpan humor, fiercely protective when pushed.",
+            "Crush", "Night Owl",
+            "Wrote a song about someone in the group and swore it was about a stranger.",
+        ),
+        (
+            "Priya Nair", "priyan", "Female", "Inner Circle",
+            "Event organizer who keeps the social calendar running and holds every spare key.",
+            "Warm, high-energy, secretly keeps score when people bail on plans.",
+            "Best Friend", "Always Online",
+            "Has a backup plan to drop out of the friend group if the drama spills over.",
+        ),
+        (
+            "Kai Okafor", "kai_o", "Male", "Popular",
+            "Streetwear reseller and smooth talker who turns every awkward silence into a joke.",
+            "Charismatic, impulsive, deflects serious talks with memes until cornered.",
+            "Friend", "Student",
+            "Owes a favor to the one person everyone else wants to avoid.",
+        ),
+        (
+            "Elena Rostova", "elenar", "Female", "Elite",
+            "Quiet heiress and chess prodigy whose one-line posts start entire threads.",
+            "Minimalist texter, surgical honesty, fascinated by people who don't flinch.",
+            "Stranger", "Early Bird",
+            "Turned down a prestigious transfer just to see how this year plays out.",
+        ),
+        (
+            "Remy Delgado", "remyd", "Non-binary", "Low-key",
+            "Coffee shop barista who hears every confession after midnight.",
+            "Grounded, sarcastic, allergic to drama yet somehow always in the middle of it.",
+            "Acquaintance", "Night Owl",
+            "Knows who actually started the rumor that kicked everything off.",
+        ),
+        (
+            "Tessa Kim", "tessak", "Female", "Rising",
+            "Ambitious student journalist chasing a story bigger than the school paper.",
+            "Curious, relentless, polite while asking dangerously specific questions.",
+            "Rival", "Student",
+            "Her biggest draft mentions your handle by name.",
+        ),
+        (
+            "Julian Park", "julianp", "Male", "Low-key",
+            "Ex-friend who disappeared for a summer and came back completely different.",
+            "Polite on the surface, lingering tension, chooses every word like a trap.",
+            "Ex", "Always Online",
+            "Still has the old messages saved from before you stopped talking.",
+        ),
+    ];
+
+    let genre_flavor = match genre.trim().to_ascii_lowercase().as_str() {
+        "dark fantasy" => " — rumored to carry an old oath.",
+        "sci-fi" => " — plugged into off-grid comms.",
+        "thriller" => " — watching exits first.",
+        _ => "",
+    };
+
+    (0..count)
+        .map(|i| {
+            let entry = pool[(i + seed_offset) % pool.len()];
+            let suffix = if i + seed_offset >= pool.len() {
+                format!("{}", ((i + seed_offset) / pool.len()) + 1)
+            } else {
+                String::new()
+            };
+            GeneratedCastMember {
+                name: format!("{}{}", entry.0, if suffix.is_empty() { "".into() } else { format!(" {suffix}") }),
+                handle: format!("{}{}", entry.1, suffix),
+                gender_type: entry.2.to_string(),
+                social_standing: entry.3.to_string(),
+                description: format!("{}{}", entry.4, genre_flavor),
+                behavior: entry.5.to_string(),
+                starting_relation: entry.6.to_string(),
+                routine_preset: entry.7.to_string(),
+                secret_fact: Some(entry.8.to_string()),
+            }
+        })
+        .collect()
 }

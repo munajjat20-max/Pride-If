@@ -13,6 +13,7 @@ use state::AppState;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(ai::local_gguf::init_plugin())
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -28,6 +29,7 @@ pub fn run() {
             commands::stories::load_story,
             commands::stories::delete_story,
             commands::stories::seed_starter_pack,
+            commands::stories::generate_story_cast,
             commands::social::get_feed,
             commands::social::create_post,
             commands::social::reply_post,
@@ -68,6 +70,9 @@ pub fn run() {
             commands::settings::fetch_local_http_models,
             commands::settings::scan_local_models,
             commands::settings::get_image_engine_status,
+            commands::settings::pick_gguf_model,
+            commands::settings::load_embedded_gguf,
+            commands::settings::unload_embedded_gguf,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Status Local");

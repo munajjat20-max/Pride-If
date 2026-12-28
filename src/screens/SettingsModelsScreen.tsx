@@ -6,7 +6,10 @@ import {
   Download,
   Eye,
   EyeOff,
+  FolderOpen,
   FolderSearch,
+  Play,
+  Square,
   RefreshCw,
   Trash2,
   XCircle,
@@ -105,6 +108,56 @@ export function SettingsModelsScreen({
       } else {
         setFeedback("Server responded, but returned an empty model list.");
       }
+    } catch (e) {
+      setFeedback(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pickGgufSaf = async () => {
+    setBusy(true);
+    setFeedback("Opening Android file picker (SAF)...");
+    try {
+      const picked = await api.pickGgufModel();
+      const next = { ...settings, mode: "embedded_gguf", gguf_model_path: picked.path };
+      setSettings(next);
+      const st = await api.saveEngineSettings(next);
+      setStatus(st);
+      onStatusChanged(st);
+      const mb = (picked.sizeBytes / (1024 * 1024)).toFixed(1);
+      setFeedback(`Imported ${picked.name} (${mb} MB) into app storage.`);
+    } catch (e) {
+      setFeedback(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadNativeGguf = async () => {
+    setBusy(true);
+    setFeedback("Loading GGUF into native llama.cpp...");
+    try {
+      await api.saveEngineSettings(settings);
+      const st = await api.loadEmbeddedGguf();
+      setStatus(st);
+      onStatusChanged(st);
+      setFeedback(`Model loaded (resident: ${st.resident_engine}).`);
+    } catch (e) {
+      setFeedback(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const unloadNativeGguf = async () => {
+    setBusy(true);
+    setFeedback("Unloading native LLM...");
+    try {
+      const st = await api.unloadEmbeddedGguf();
+      setStatus(st);
+      onStatusChanged(st);
+      setFeedback("Native LLM unloaded from memory.");
     } catch (e) {
       setFeedback(String(e));
     } finally {
@@ -349,9 +402,39 @@ export function SettingsModelsScreen({
           {/* Embedded GGUF + SD 1.5 / LCM-LoRA Section */}
           {settings.mode === "embedded_gguf" && (
             <div className="space-y-3 pt-1">
-              <p className="text-[11px] leading-relaxed text-[#9CA3AF]">
-                Store local model paths for <code className="text-[#D1D5DB]">Qwen3-1.7B-abliterated</code> (GGUF), <code className="text-[#D1D5DB]">DreamShaper v8</code>, and <code className="text-[#D1D5DB]">lcm-lora-sdv1-5</code>. Native execution activates when compiled with <code className="text-[#D1D5DB]">--features local-llm</code> / <code className="text-[#D1D5DB]">local-image</code>; until then it falls back cleanly to Offline Sim.
+                            <p className="text-[11px] leading-relaxed text-[#9CA3AF]">
+                In-app <code className="text-[#D1D5DB]">llama.cpp</code> JNI bridge runs{" "}
+                <code className="text-[#D1D5DB]">Qwen3-1.7B-abliterated</code> (Q4_K_M) directly on Android — no Termux needed.{" "}
+                <code className="text-[#D1D5DB]">DreamShaper v8</code> and{" "}
+                <code className="text-[#D1D5DB]">LCM-LoRA</code> are optional deferred batch assets (never held resident alongside the LLM).
               </p>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={pickGgufSaf}
+                  className="flex items-center justify-center gap-1.5 rounded-xl bg-[#2F80ED] px-3 py-2.5 text-xs font-semibold text-white active:scale-[0.98]"
+                >
+                  <FolderOpen className="h-4 w-4" /> Pick GGUF (SAF)
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || !settings.gguf_model_path.trim()}
+                  onClick={loadNativeGguf}
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-[#2F80ED] px-3 py-2.5 text-xs font-semibold text-[#60A5FA] disabled:opacity-45"
+                >
+                  <Play className="h-3.5 w-3.5" /> Load Model
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || status?.resident_engine !== "llm_loaded"}
+                  onClick={unloadNativeGguf}
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-[#262626] bg-[#101010] px-3 py-2.5 text-xs font-semibold text-[#D1D5DB] disabled:opacity-45"
+                >
+                  <Square className="h-3.5 w-3.5" /> Unload
+                </button>
+              </div>
 
               <div className="flex gap-2">
                 <input

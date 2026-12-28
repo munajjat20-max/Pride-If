@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { HubBottomNav, StoryBottomNav, type HubTab, type StoryTab } from "./components/BottomNav";
 import { ArcProgressScreen } from "./screens/ArcProgressScreen";
@@ -20,21 +20,121 @@ type Screen =
   | { kind: "dm"; threadId: string; npcId: string; npcName: string }
   | { kind: "npc_profile"; charId: string };
 
+const ROOT_SCREEN: Screen = { kind: "hub", tab: "home" };
+
+function screensEqual(a: Screen, b: Screen): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "hub" && b.kind === "hub") return a.tab === b.tab;
+  if (a.kind === "story" && b.kind === "story") return a.tab === b.tab;
+  if (a.kind === "dm" && b.kind === "dm") return a.threadId === b.threadId;
+  if (a.kind === "npc_profile" && b.kind === "npc_profile") return a.charId === b.charId;
+  return true;
+}
+
 export default function App() {
   const [stories, setStories] = useState<StorySummary[]>([]);
   const [activeStory, setActiveStory] = useState<StorySummary | null>(null);
   const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
   const [focusPostId, setFocusPostId] = useState<number | null>(null);
-  const [screen, setScreen] = useState<Screen>({ kind: "hub", tab: "home" });
-  const [prevScreen, setPrevScreen] = useState<Screen>({ kind: "hub", tab: "home" });
+  const [screen, setScreen] = useState<Screen>(ROOT_SCREEN);
+
+  // Full navigation history stack mirrored to window.history so Android swipe-back
+  // always pops to the previous in-app page (like Threads/Instagram) instead of jumping home.
+  const stackRef = useRef<Screen[]>([ROOT_SCREEN]);
+  const activeStoryRef = useRef<StorySummary | null>(null);
+  activeStoryRef.current = activeStory;
+
+  const navigate = useCallback((next: Screen, replace = false) => {
+    const stack = stackRef.current;
+    const current = stack[stack.length - 1] ?? ROOT_SCREEN;
+
+    if (!replace && screensEqual(current, next)) {
+      return;
+    }
+
+    if (replace) {
+      stack[stack.length - 1] = next;
+      window.history.replaceState({ navDepth: stack.length - 1, screen: next }, "");
+    } else {
+      stack.push(next);
+      window.history.pushState({ navDepth: stack.length - 1, screen: next }, "");
+    }
+    setScreen(next);
+  }, []);
+
+  const resetTo = useCallback((next: Screen) => {
+    stackRef.current = [next];
+    window.history.replaceState({ navDepth: 0, screen: next }, "");
+    setScreen(next);
+  }, []);
+
+  const goBack = useCallback(() => {
+    if (stackRef.current.length > 1) {
+      window.history.back();
+      return;
+    }
+    // At root of a story or sub-screen without history depth, return to hub home
+    setScreen((cur) => {
+      if (cur.kind !== "hub" || cur.tab !== "home") {
+        stackRef.current = [ROOT_SCREEN];
+        window.history.replaceState({ navDepth: 0, screen: ROOT_SCREEN }, "");
+        return ROOT_SCREEN;
+      }
+      return cur;
+    });
+  }, []);
+
+  useEffect(() => {
+    // Seed initial history entry so the very first swipe-back stays inside the app
+    window.history.replaceState({ navDepth: 0, screen: ROOT_SCREEN }, "");
+
+    const onPopState = (ev: PopStateEvent) => {
+      const stack = stackRef.current;
+      const state = ev.state as { navDepth?: number; screen?: Screen } | null;
+
+      if (state && typeof state.navDepth === "number" && state.navDepth >= 0) {
+        const targetDepth = Math.min(state.navDepth, Math.max(0, stack.length - 1));
+        stackRef.current = stack.slice(0, targetDepth + 1);
+        let target = stackRef.current[targetDepth] ?? state.screen ?? ROOT_SCREEN;
+        // Guard against restoring a story/dm/profile screen after its story was deleted
+        if (
+          (target.kind === "story" || target.kind === "dm" || target.kind === "npc_profile") &&
+          !activeStoryRef.current
+        ) {
+          target = ROOT_SCREEN;
+          stackRef.current = [ROOT_SCREEN];
+        }
+        setScreen(target);
+        return;
+      }
+
+      if (stack.length > 1) {
+        stack.pop();
+        let target = stack[stack.length - 1] ?? ROOT_SCREEN;
+        if (
+          (target.kind === "story" || target.kind === "dm" || target.kind === "npc_profile") &&
+          !activeStoryRef.current
+        ) {
+          target = ROOT_SCREEN;
+          stackRef.current = [ROOT_SCREEN];
+        }
+        setScreen(target);
+      } else {
+        setScreen(ROOT_SCREEN);
+      }
+    };
+
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   const refreshHub = async () => {
     try {
       const [list, st] = await Promise.all([api.listStories(), api.getModelStatus()]);
       setStories(list);
       setModelStatus(st);
-      if (activeStory) {
-        const match = list.find((x) => x.id === activeStory.id) || null;
+      if (activeStoryRef.current) {
+        const match = list.find((x) => x.id === activeStoryRef.current?.id) || null;
         setActiveStory(match);
       }
     } catch {
@@ -49,80 +149,87 @@ export default function App() {
   const openStory = async (s: StorySummary, initialTab: StoryTab = "feed") => {
     const loaded = await api.loadStory(s.id);
     setActiveStory(loaded);
-    setScreen({ kind: "story", tab: initialTab });
+    navigate({ kind: "story", tab: initialTab });
   };
 
   const openSettings = () => {
-    setPrevScreen(screen);
-    setScreen({ kind: "settings" });
+    navigate({ kind: "settings" });
   };
 
   const openNpcProfile = (charId: string) => {
-    setPrevScreen(screen);
-    setScreen({ kind: "npc_profile", charId });
+    navigate({ kind: "npc_profile", charId });
   };
 
   const openDm = async (npcId: string, npcName: string) => {
     const threadId = await api.startDmThread(npcId);
-    setScreen({ kind: "dm", threadId, npcId, npcName });
+    navigate({ kind: "dm", threadId, npcId, npcName });
   };
 
   if (screen.kind === "builder") {
     return (
-      <StoryBuilderScreen
-        onBack={() => setScreen({ kind: "hub", tab: "home" })}
-        onCreated={async (summary) => {
-          setActiveStory(summary);
-          await refreshHub();
-          setScreen({ kind: "story", tab: "feed" });
-        }}
-      />
+      <div className="screen-enter h-full">
+        <StoryBuilderScreen
+          onBack={goBack}
+          onCreated={async (summary) => {
+            setActiveStory(summary);
+            await refreshHub();
+            // Replace builder on stack with the new story so back returns to hub home
+            navigate({ kind: "story", tab: "feed" }, true);
+          }}
+        />
+      </div>
     );
   }
 
   if (screen.kind === "settings") {
     return (
-      <SettingsModelsScreen
-        activeStory={activeStory}
-        onBack={() => setScreen(prevScreen)}
-        onStatusChanged={setModelStatus}
-        onStoryDeleted={async () => {
-          setActiveStory(null);
-          await refreshHub();
-          setScreen({ kind: "hub", tab: "home" });
-        }}
-      />
+      <div className="screen-enter h-full">
+        <SettingsModelsScreen
+          activeStory={activeStory}
+          onBack={goBack}
+          onStatusChanged={setModelStatus}
+          onStoryDeleted={async () => {
+            setActiveStory(null);
+            await refreshHub();
+            resetTo(ROOT_SCREEN);
+          }}
+        />
+      </div>
     );
   }
 
   if (screen.kind === "dm" && activeStory) {
     return (
-      <ChatThreadScreen
-        threadId={screen.threadId}
-        npcId={screen.npcId}
-        npcName={screen.npcName}
-        onBack={() => setScreen({ kind: "story", tab: "messages" })}
-        onOpenNpcProfile={openNpcProfile}
-        onStoryUpdated={refreshHub}
-      />
+      <div className="screen-enter h-full">
+        <ChatThreadScreen
+          threadId={screen.threadId}
+          npcId={screen.npcId}
+          npcName={screen.npcName}
+          onBack={goBack}
+          onOpenNpcProfile={openNpcProfile}
+          onStoryUpdated={refreshHub}
+        />
+      </div>
     );
   }
 
   if (screen.kind === "npc_profile" && activeStory) {
     return (
-      <ProfileScreen
-        charId={screen.charId}
-        onBack={() => setScreen(prevScreen)}
-        onOpenSettings={openSettings}
-        onMessageNpc={openDm}
-      />
+      <div className="screen-enter h-full">
+        <ProfileScreen
+          charId={screen.charId}
+          onBack={goBack}
+          onOpenSettings={openSettings}
+          onMessageNpc={openDm}
+        />
+      </div>
     );
   }
 
   if (screen.kind === "story" && activeStory) {
     return (
       <div className="flex h-full flex-col bg-[#101010]">
-        <div className="min-h-0 flex-1">
+        <div className="screen-enter min-h-0 flex-1" key={`story-${screen.tab}`}>
           {screen.tab === "feed" && (
             <FeedScreen
               story={activeStory}
@@ -130,7 +237,7 @@ export default function App() {
               onFocusHandled={() => setFocusPostId(null)}
               onExitHome={async () => {
                 await refreshHub();
-                setScreen({ kind: "hub", tab: "home" });
+                resetTo(ROOT_SCREEN);
               }}
               onStoryUpdated={refreshHub}
               onOpenNpcProfile={openNpcProfile}
@@ -140,7 +247,7 @@ export default function App() {
           {screen.tab === "messages" && (
             <MessagesScreen
               onOpenThread={(threadId, npcId, npcName) =>
-                setScreen({ kind: "dm", threadId, npcId, npcName })
+                navigate({ kind: "dm", threadId, npcId, npcName })
               }
             />
           )}
@@ -149,7 +256,7 @@ export default function App() {
               onReadAll={refreshHub}
               onOpenPost={(postId) => {
                 setFocusPostId(postId);
-                setScreen({ kind: "story", tab: "feed" });
+                navigate({ kind: "story", tab: "feed" });
               }}
             />
           )}
@@ -159,7 +266,7 @@ export default function App() {
           active={screen.tab}
           unreadDms={activeStory.unread_dms}
           unreadAlerts={activeStory.unread_notifications}
-          onSelect={(tab) => setScreen({ kind: "story", tab })}
+          onSelect={(tab) => navigate({ kind: "story", tab })}
         />
       </div>
     );
@@ -168,16 +275,16 @@ export default function App() {
   const hubTab = screen.kind === "hub" ? screen.tab : "home";
   return (
     <div className="flex h-full flex-col bg-[#101010]">
-      <div className="min-h-0 flex-1">
+      <div className="screen-enter min-h-0 flex-1" key={`hub-${hubTab}`}>
         {hubTab === "profile" ? (
           <SettingsModelsScreen
             activeStory={activeStory}
-            onBack={() => setScreen({ kind: "hub", tab: "home" })}
+            onBack={goBack}
             onStatusChanged={setModelStatus}
             onStoryDeleted={async () => {
               setActiveStory(null);
               await refreshHub();
-              setScreen({ kind: "hub", tab: "home" });
+              resetTo(ROOT_SCREEN);
             }}
           />
         ) : (
@@ -185,7 +292,7 @@ export default function App() {
             stories={stories}
             modelStatus={modelStatus}
             searchMode={hubTab === "search"}
-            onCreateOwn={() => setScreen({ kind: "builder" })}
+            onCreateOwn={() => navigate({ kind: "builder" })}
             onOpenStory={(s) => openStory(s, "feed")}
             onOpenNotifications={(s) => openStory(s, "notifications")}
             onOpenSettings={openSettings}
@@ -193,7 +300,7 @@ export default function App() {
           />
         )}
       </div>
-      <HubBottomNav active={hubTab} onSelect={(tab) => setScreen({ kind: "hub", tab })} />
+      <HubBottomNav active={hubTab} onSelect={(tab) => navigate({ kind: "hub", tab })} />
     </div>
   );
 }

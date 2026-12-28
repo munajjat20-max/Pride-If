@@ -363,3 +363,21 @@ export interface TimeAdvanceResult {
   new_posts_generated: number;
   engine_source: string;
 }
+
+export interface PickedModelResult {
+  path: string;
+  name: string;
+  sizeBytes: number;
+}
+
+export interface GeneratedCastMember {
+  name: string;
+  handle: string;
+  gender_type: string;
+  description: string;
+  behavior: string;
+  starting_relation: string;
+  routine_preset: string;
+  social_standing: string;
+  secret_fact?: string | null;
+}

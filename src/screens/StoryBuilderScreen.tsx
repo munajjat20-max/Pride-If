@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowLeft, Calendar, ChevronDown, ChevronUp, Plus, Trash2 } from "lucide-react";
+import { ArrowLeft, Calendar, ChevronDown, ChevronUp, Loader2, Minus, Plus, Sparkles, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { Avatar } from "../components/Avatar";
 import type { CharacterDraft, StorySummary } from "../types";
@@ -15,7 +15,7 @@ const FOLLOWER_PRESETS = [
   { label: "Famous (6.5K)", value: 6500 },
 ];
 
-type NpcForm = CharacterDraft & { customGender: string };
+type NpcForm = CharacterDraft & { customGender: string; socialStanding?: string };
 
 function makeEmptyNpc(index: number): NpcForm {
   return {
@@ -56,6 +56,9 @@ export function StoryBuilderScreen({
   const [playerDescription, setPlayerDescription] = useState("");
   const [startingFollowers, setStartingFollowers] = useState(1500);
 
+  const [castCount, setCastCount] = useState(4);
+  const [generatingCast, setGeneratingCast] = useState(false);
+  const [castFeedback, setCastFeedback] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -132,6 +135,42 @@ export function StoryBuilderScreen({
     setExpandedIdx(0);
   };
 
+  const handleGenerateCast = async () => {
+    setGeneratingCast(true);
+    setErr(null);
+    setCastFeedback(null);
+    try {
+      const generated = await api.generateStoryCast(
+        title.trim() || `${genre} Story`,
+        description.trim() || `A ${genre} social narrative with rivalries, friendships, and secrets.`,
+        genre,
+        castCount
+      );
+      const mapped: NpcForm[] = generated.map((g) => {
+        const isStdGender = GENDER_OPTIONS.slice(0, 3).includes(g.gender_type);
+        return {
+          name: g.name,
+          handle: g.handle,
+          gender_type: isStdGender ? g.gender_type : "Custom",
+          customGender: isStdGender ? "" : g.gender_type,
+          description: g.description,
+          behavior: g.behavior,
+          starting_relation: g.starting_relation,
+          routine_preset: g.routine_preset,
+          socialStanding: g.social_standing,
+          secret_fact: g.secret_fact || "",
+        };
+      });
+      setCharacters(mapped);
+      setExpandedIdx(0);
+      setCastFeedback(`Generated ${mapped.length} unique characters — expand any card to tweak.`);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setGeneratingCast(false);
+    }
+  };
+
   const validNpcs = characters.filter((c) => c.name.trim().length > 0);
   const canStart = title.trim().length > 0 && validNpcs.length >= 1 && !busy;
 
@@ -145,7 +184,7 @@ export function StoryBuilderScreen({
         handle: c.handle.trim(),
         gender_type:
           c.gender_type === "Custom" ? c.customGender.trim() || "Custom" : c.gender_type,
-        description: c.description.trim(),
+        description: c.socialStanding ? `[${c.socialStanding}] ${c.description.trim()}` : c.description.trim(),
         behavior: c.behavior.trim(),
         starting_relation: c.starting_relation,
         routine_preset: c.routine_preset,
@@ -303,6 +342,73 @@ export function StoryBuilderScreen({
             </button>
           </div>
 
+          {/* AI Auto-Cast Generator */}
+          <div className="rounded-2xl border border-[#2F80ED]/30 bg-gradient-to-br from-[#162032] to-[#14171F] p-3.5 space-y-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[#F3F5F7]">
+                  <Sparkles className="h-3.5 w-3.5 text-[#60A5FA]" />
+                  AI Auto-Cast
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#9CA3AF]">
+                  Pick how many people you want — AI creates gender, bio, personality &amp; social standing.
+                </p>
+              </div>
+              <div className="flex items-center gap-1 rounded-full border border-[#262626] bg-[#101010] p-1">
+                <button
+                  type="button"
+                  onClick={() => setCastCount((n) => Math.max(1, n - 1))}
+                  className="flex h-6 w-6 items-center justify-center rounded-full text-[#9CA3AF] hover:bg-[#1E222B] hover:text-white"
+                  aria-label="Decrease character count"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+                <span className="w-6 text-center tabular-nums text-xs font-bold text-[#F3F5F7]">
+                  {castCount}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCastCount((n) => Math.min(12, n + 1))}
+                  className="flex h-6 w-6 items-center justify-center rounded-full text-[#9CA3AF] hover:bg-[#1E222B] hover:text-white"
+                  aria-label="Increase character count"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="range"
+                min={1}
+                max={12}
+                value={castCount}
+                onChange={(e) => setCastCount(Number(e.target.value))}
+                className="flex-1 accent-[#2F80ED]"
+              />
+              <button
+                type="button"
+                disabled={generatingCast || busy}
+                onClick={handleGenerateCast}
+                className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#2F80ED] px-4 py-2 text-xs font-semibold text-white active:scale-[0.98] disabled:opacity-50"
+              >
+                {generatingCast ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> Generating...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3.5 w-3.5" /> Generate {castCount}
+                  </>
+                )}
+              </button>
+            </div>
+
+            {castFeedback && (
+              <p className="text-[11px] font-medium text-[#60A5FA]">{castFeedback}</p>
+            )}
+          </div>
+
           {characters.map((c, idx) => {
             const open = expandedIdx === idx;
             const genderLabel =
@@ -320,7 +426,7 @@ export function StoryBuilderScreen({
                         {c.name || `Character ${idx + 1}`}
                       </div>
                       <div className="text-[11px] text-[#8A8F98]">
-                        {genderLabel} · {c.starting_relation} · {c.routine_preset}
+                        {genderLabel} · {c.starting_relation} · {c.routine_preset}{c.socialStanding ? ` · ${c.socialStanding}` : ""}
                       </div>
                     </div>
                   </div>

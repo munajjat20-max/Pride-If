@@ -1,4 +1,4 @@
-name: Build Android APK
+﻿name: Build Android APK
 
 on:
   push:
@@ -150,6 +150,46 @@ jobs:
           print("Patched Gradle + AndroidManifest.xml + network_security_config.xml")
           PY
 
+      - name: Install CMake & Ninja for native llama.cpp JNI bridge
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+
+      - name: Cache llama.cpp source & arm64-v8a build
+        id: cache-llama
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/llama.cpp
+            build-llama-arm64
+          key: llama-cpp-arm64-b10677-ndk28-16k
+
+      - name: Clone & verify pinned ggml-org/llama.cpp
+        if: steps.cache-llama.outputs.cache-hit != 'true'
+        env:
+          LLAMA_CPP_REF: b10677
+        run: |
+          mkdir -p vendor
+          git clone --depth 1 --branch "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp.git vendor/llama.cpp
+          grep -q "llama_memory_clear" vendor/llama.cpp/include/llama.h || { echo "::error::llama_memory_clear missing in pinned llama.cpp"; exit 1; }
+          grep -q "llama_model_get_vocab" vendor/llama.cpp/include/llama.h || { echo "::error::llama_model_get_vocab missing in pinned llama.cpp"; exit 1; }
+
+      - name: Build libllama_jni.so (arm64-v8a, 16 KB ELF alignment)
+        run: |
+          cmake -S src-tauri/gen/android/llama-bridge -B build-llama-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_CPP_DIR="$PWD/vendor/llama.cpp" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+          cmake --build build-llama-arm64 --config Release -j $(nproc)
+
+      - name: Install LocalLlamaPlugin.kt & jniLibs (arm64-v8a)
+        run: |
+          mkdir -p src-tauri/gen/android/app/src/main/java/com/nazif/statuslocal
+          cp src-tauri/gen/android/llama-bridge/LocalLlamaPlugin.kt src-tauri/gen/android/app/src/main/java/com/nazif/statuslocal/LocalLlamaPlugin.kt
+          mkdir -p src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          find build-llama-arm64 -name "*.so" -exec cp -v {} src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/ \;
+          ls -lh src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/
       - name: Build Debug APK (aarch64)
         if: github.event.inputs.build_type != 'release'
         run: npx tauri android build --debug --apk --target aarch64
@@ -187,7 +227,14 @@ jobs:
           mkdir -p out_apk
           find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" -exec cp {} out_apk/ \;
           ls -lh out_apk/
-          SO_FILE="$(find src-tauri/gen/android/app/build/intermediates/merged_native_libs -name "libstatus_local_lib.so" | head -n 1 || true)"
+          for lib in libstatus_local_lib.so libllama_jni.so; do
+            SO_FILE="$(find src-tauri/gen/android/app/build/intermediates/merged_native_libs -name "$lib" | head -n 1 || true)"
+            if [ -n "$SO_FILE" ]; then
+              echo "=== Alignment check: $lib ==="
+              "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump" -p "$SO_FILE" | grep LOAD || true
+            fi
+          done
+          SO_FILE=""
           if [ -n "$SO_FILE" ]; then
             "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump" -p "$SO_FILE" | grep LOAD || true
           fi

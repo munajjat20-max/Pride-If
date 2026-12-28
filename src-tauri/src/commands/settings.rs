@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+﻿use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -152,7 +152,7 @@ pub fn get_image_engine_status(state: State<'_, AppState>) -> AppResult<ImageEng
 }
 
 fn compute_status(state: &AppState, s: &EngineSettings) -> ModelStatus {
-    let embedded = cfg!(feature = "local-llm");
+    let embedded = crate::ai::local_gguf::is_embedded_enabled();
     let img_enabled = cfg!(feature = "local-image");
     let gguf_exists = !s.gguf_model_path.trim().is_empty() && Path::new(s.gguf_model_path.trim()).exists();
     let sd_exists = !s.sd_model_path.trim().is_empty() && Path::new(s.sd_model_path.trim()).exists();
@@ -214,7 +214,7 @@ fn compute_status(state: &AppState, s: &EngineSettings) -> ModelStatus {
             detail: if embedded {
                 format!("Embedded GGUF: {} (exists: {})", s.gguf_model_path, gguf_exists)
             } else {
-                "Paths saved. Default CI APK omits --features local-llm; using offline sim fallback until built with NDK libclang/CMake.".into()
+                "Native JNI bridge is active on Android APK builds. On desktop, falling back to offline_sim.".into()
             },
             embedded_feature_enabled: embedded,
             image_feature_enabled: img_enabled,
@@ -244,4 +244,64 @@ fn compute_status(state: &AppState, s: &EngineSettings) -> ModelStatus {
             sd_lora_exists,
         },
     }
+}
+
+
+#[tauri::command]
+pub fn pick_gguf_model(state: State<'_, AppState>) -> AppResult<crate::ai::local_gguf::PickedModelResult> {
+    let picked = crate::ai::local_gguf::pick_gguf_model().map_err(AppError::Engine)?;
+    // Persist the picked path immediately into settings.json
+    let mut settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?;
+    settings.gguf_model_path = picked.path.clone();
+    if settings.mode != "embedded_gguf" {
+        settings.mode = "embedded_gguf".to_string();
+    }
+    let json = serde_json::to_string_pretty(&*settings)
+        .map_err(|e| AppError::Engine(format!("Serialize settings failed: {e}")))?;
+    let path = state.data_dir.join("settings.json");
+    let _ = std::fs::write(path, json);
+    Ok(picked)
+}
+
+#[tauri::command]
+pub fn load_embedded_gguf(state: State<'_, AppState>) -> AppResult<ModelStatus> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?
+        .clone();
+    let gguf_path = settings.gguf_model_path.trim().to_string();
+    if gguf_path.is_empty() {
+        return Err(AppError::Engine("Pick or enter a GGUF model path first.".into()));
+    }
+    let loaded = crate::ai::local_gguf::load_model(&gguf_path, settings.n_ctx, 4)
+        .map_err(AppError::Engine)?;
+    if !loaded {
+        return Err(AppError::Engine(format!("Failed to load GGUF model: {gguf_path}")));
+    }
+    if let Ok(mut coord) = state.coordinator.lock() {
+        let label = std::path::Path::new(&gguf_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "gguf".to_string());
+        coord.set_llm_loaded(&label);
+    }
+    Ok(compute_status(&state, &settings))
+}
+
+#[tauri::command]
+pub fn unload_embedded_gguf(state: State<'_, AppState>) -> AppResult<ModelStatus> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Engine("Lock poisoned".into()))?
+        .clone();
+    let _ = crate::ai::local_gguf::unload_model();
+    if let Ok(mut coord) = state.coordinator.lock() {
+        coord.set_unloaded();
+    }
+    Ok(compute_status(&state, &settings))
 }
