@@ -1135,6 +1135,59 @@ pub fn send_dm(
         params![clock.elapsed_minutes, gen.reply, thread_id],
     )?;
 
+    // Every 10 messages in this thread, compact recent exchange into a reflection summary
+    // stored in character_memories (synced into characters/<Name>.md Long-Term Summary).
+    let thread_msg_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM dm_messages WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if thread_msg_count > 0 && thread_msg_count % 10 == 0 {
+        let mut last_lines: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT c.name, m.content FROM dm_messages m JOIN characters c ON c.id = m.sender_id
+             WHERE m.thread_id = ?1 ORDER BY m.id DESC LIMIT 10",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![thread_id], |r| {
+                Ok(format!("{}: {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for r in rows.flatten() {
+                    last_lines.push(r);
+                }
+            }
+        }
+        last_lines.reverse();
+        if !last_lines.is_empty() {
+            let (summary_text, sum_imp) = crate::ai::engine::generate_day_reflection(
+                &settings,
+                &npc_name,
+                clock.game_day,
+                &last_lines,
+            );
+            let compact = format!("Chat recap (msg {}): {}", thread_msg_count, summary_text);
+            let _ = insert_memory(
+                conn,
+                NewMemory {
+                    owner_char_id: &npc_id,
+                    subject_char_id: Some(&player_id),
+                    clock: &clock,
+                    location: Some("DM"),
+                    memory_kind: "reflection",
+                    visibility: "private_pair",
+                    confidence: 1.0,
+                    importance: sum_imp,
+                    emotional_salience: 0.6,
+                    is_pinned: false,
+                    source_event_id: None,
+                    source_type: "dm",
+                    memory_text: &compact,
+                },
+            );
+        }
+    }
+
     let _ = maybe_leak_rumor(
         conn,
         &player_id,
@@ -1621,6 +1674,27 @@ pub fn propose_user_event(
             }
         }
     }
+    let player_id_ev: Option<String> = conn
+        .query_row("SELECT id FROM characters WHERE is_player = 1 LIMIT 1", [], |r| r.get(0))
+        .ok();
+    // Detect explicit relationship shifts in player-created events (e.g. Friend -> Lover)
+    let event_rel_shift: Option<(&str, &str, i64, i64, i64)> = if ["lover", "lovers", "dating", "girlfriend", "boyfriend", "couple", "partner", "married"]
+        .iter()
+        .any(|kw| lower_ev.contains(kw))
+    {
+        Some(("Lover", "dating", 85, 80, 15))
+    } else if ["crush", "flirt", "confess"].iter().any(|kw| lower_ev.contains(kw)) {
+        Some(("Crush", "crush", 58, 48, 25))
+    } else if ["best friend", "ride or die"].iter().any(|kw| lower_ev.contains(kw)) {
+        Some(("Best Friend", "none", 75, 78, 8))
+    } else if ["breakup", "broke up", "ex "].iter().any(|kw| lower_ev.contains(kw)) {
+        Some(("Ex", "ex", -20, -15, 72))
+    } else if ["enemy", "enemies", "rival", "hate", "betray", "fight"].iter().any(|kw| lower_ev.contains(kw)) {
+        Some(("Rival", "none", -45, -35, 78))
+    } else {
+        None
+    };
+
     for (nid, _) in &matched_npcs {
         let _ = insert_memory(
             conn,
@@ -1640,6 +1714,30 @@ pub fn propose_user_event(
                 memory_text: &format!("Active story twist: {}", eval.final_description),
             },
         );
+        if let (Some(ref pid), Some((lbl, rom, aff, tr, ten))) = (&player_id_ev, event_rel_shift) {
+            let _ = crate::db::relationships::upsert_relationship_edge(
+                conn,
+                pid,
+                nid,
+                aff,
+                tr,
+                ten,
+                Some(lbl),
+                rom,
+                clock.elapsed_minutes,
+            );
+            let _ = crate::db::relationships::upsert_relationship_edge(
+                conn,
+                nid,
+                pid,
+                aff,
+                tr,
+                ten,
+                Some(lbl),
+                rom,
+                clock.elapsed_minutes,
+            );
+        }
     }
 
     if fired_now {

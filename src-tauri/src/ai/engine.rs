@@ -151,6 +151,21 @@ fn looks_degenerate(cleaned: &str, recent_npc: &[String]) -> bool {
     {
         return true;
     }
+    // Catch Gemma 3 1B slipping into helpful corporate AI-assistant mode
+    if [
+        "let me break it down",
+        "ready to dive in",
+        "game-changer",
+        "let's keep the conversation",
+        "i'm analyzing",
+        "key issue you want me",
+        "great for beginners",
+    ]
+    .iter()
+    .any(|p| lc.contains(p))
+    {
+        return true;
+    }
     false
 }
 
@@ -284,22 +299,34 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
             format!("\nSocial circle: {}", truncate_chars(input.rel_triangle_slice.trim(), 220))
         };
 
-        // Zero inline few-shot dialogue lines so 1B models never parrot them verbatim
+        // Expanded texting-game coordinator prompt (mirrors main_prompt.md + mainstory.md + <Name>.md)
+        let energy_note = if input.was_asleep_breakthrough {
+            "Energy: just woken up, sleepy and groggy."
+        } else if input.clock.hour >= 23 || input.clock.hour < 5 {
+            "Energy: late night, slightly tired."
+        } else {
+            "Energy: awake and present."
+        };
         let chat_system = format!(
-            "You are {} (@{}), {}. {}\nPersonality: {}\nText naturally like a real person on a phone in 1 to 2 lively sentences (8-28 words).\nReact directly to what they just said with your own opinion, mood, or a follow-up question.\nCurrent vibe with them: {}{}\nTime: {} {}.{}{}{}{}",
+            "You are coordinating a fictional texting game and playing ONLY as {} (@{}, {}). You are NOT an AI assistant or tutor.\n\n[CHARACTER SHEET]\nBio: {}\nPersonality & voice: {}\nCurrent relationship with them: {} (affinity {}, trust {})\n{}\n{}\n{}{}{}{}\nTime: {} {}.\n\n[HOW TO TEXT]\n- Stay strictly in character as {}. Never break character or speak like a helpful AI.\n- Text like a real human on a phone: casual, natural, mostly lowercase, 1-2 short sentences (4-22 words). No em-dashes, bullet points, or corporate buzzwords.\n- Follow the player's lead and any active story events/twists above immediately.\n- React naturally and humanly to flirting, affection, and romance based on your relationship status, trust, mood, and energy level — don't give stiff bot refusals when it fits the character and relationship.\n- If they bring up something random (coding, trivia, homework), react how {} actually would (tease, act confused, or brush it off) instead of explaining it.",
             input.npc_name,
             input.npc_handle,
             input.npc_gender,
             input.npc_desc,
             input.npc_behavior,
             input.relation_label,
-            remember_line,
-            input.clock.weekday,
-            input.clock.short_time,
+            input.affinity,
+            input.trust,
+            energy_note,
             asleep_note,
+            remember_line,
             event_twist_line,
             rel_triangle_line,
-            hook_line
+            hook_line,
+            input.clock.weekday,
+            input.clock.short_time,
+            input.npc_name,
+            npc_first
         );
 
         roles.push("system".to_string());
@@ -309,7 +336,11 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
             contents.push(txt);
         }
         roles.push("user".to_string());
-        contents.push(input.player_message.trim().to_string());
+        contents.push(format!(
+            "{}\n[text back in character as {}, casual 1-2 short sentences, no assistant tone]",
+            input.player_message.trim(),
+            input.npc_name
+        ));
 
         let start = Instant::now();
         let mut res = local_gguf::generate_chat_with_embedded_gguf(
@@ -1102,6 +1133,90 @@ pub struct GeneratedCastMember {
     pub secret_fact: Option<String>,
 }
 
+fn build_gender_mix_plan(target: usize) -> String {
+    match target {
+        1 => "1 character (Male or Female)".to_string(),
+        2 => "1 man (Male) and 1 woman (Female)".to_string(),
+        3 => "1 man (Male), 1 woman (Female), and 1 wildcard (Male, Female, or Non-binary)".to_string(),
+        n => {
+            let women = n / 2;
+            let men = n - women;
+            format!("{men} men (Male) and {women} women (Female)")
+        }
+    }
+}
+
+fn parse_cast_member(
+    item: &Value,
+    idx: usize,
+    seen_handles: &mut std::collections::HashSet<String>,
+) -> Option<GeneratedCastMember> {
+    let name = truncate_chars(item["name"].as_str().unwrap_or(""), 40);
+    if name.is_empty() {
+        return None;
+    }
+    let raw_handle = item["handle"]
+        .as_str()
+        .unwrap_or("")
+        .trim_start_matches('@')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect::<String>();
+    let mut handle = if raw_handle.is_empty() {
+        name.to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(14)
+            .collect::<String>()
+    } else {
+        truncate_chars(&raw_handle, 20)
+    };
+    if handle.is_empty() {
+        handle = format!("npc{}", idx + 1);
+    }
+    if !seen_handles.insert(handle.clone()) {
+        handle = format!("{}{}", handle, idx + 1);
+        seen_handles.insert(handle.clone());
+    }
+
+    let gender_type = truncate_chars(item["gender_type"].as_str().unwrap_or("Male"), 28);
+    let description = truncate_chars(item["description"].as_str().unwrap_or(""), 160);
+    let behavior = truncate_chars(item["behavior"].as_str().unwrap_or(""), 160);
+    let starting_relation =
+        normalize_relation(item["starting_relation"].as_str().unwrap_or("Acquaintance"));
+    let routine_preset =
+        normalize_routine(item["routine_preset"].as_str().unwrap_or("Always Online"));
+    let social_standing =
+        truncate_chars(item["social_standing"].as_str().unwrap_or("Well-known"), 28);
+    let secret_raw = truncate_chars(item["secret_fact"].as_str().unwrap_or(""), 140);
+    let secret_fact = if secret_raw.is_empty() {
+        None
+    } else {
+        Some(secret_raw)
+    };
+
+    Some(GeneratedCastMember {
+        name,
+        handle,
+        gender_type: if gender_type.is_empty() {
+            "Male".into()
+        } else {
+            gender_type
+        },
+        description,
+        behavior,
+        starting_relation,
+        routine_preset,
+        social_standing: if social_standing.is_empty() {
+            "Well-known".into()
+        } else {
+            social_standing
+        },
+        secret_fact,
+    })
+}
+
 pub fn generate_cast(
     settings: &EngineSettings,
     story_title: &str,
@@ -1116,108 +1231,130 @@ pub fn generate_cast(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-    let max_tokens = ((target as u32) * 160).clamp(520, 1500);
+    let max_tokens = ((target as u32) * 180).clamp(560, 1600);
+    let clean_title = if story_title.trim().is_empty() {
+        "Untitled Story"
+    } else {
+        story_title.trim()
+    };
+    let clean_desc = if story_description.trim().is_empty() {
+        "Social drama, friendships, rivalries, rumors, and late-night texts."
+    } else {
+        story_description.trim()
+    };
+    let gender_plan = build_gender_mix_plan(target);
 
     if settings.mode == "local_http" || settings.mode == "embedded_gguf" {
-        let system_prompt = "You are a character designer for an interactive social narrative simulator. Respond ONLY as a JSON array of character objects. Every object must have keys: name, handle (lowercase alphanumeric/underscore, no @), gender_type (Male|Female|Non-binary|or custom string), description (1 short vivid bio sentence), behavior (personality, texting style, flaws), starting_relation (Stranger|Acquaintance|Friend|Best Friend|Rival|Crush|Ex), routine_preset (Student|Night Owl|Athlete|Early Bird|Always Online), social_standing (Low-key|Rising|Well-known|Popular|Influencer|Outsider|Inner Circle), secret_fact (short hidden detail or empty string). Make every character distinct.";
+        let system_prompt = "You are the casting director for an interactive texting story game. Follow every step strictly and respond ONLY with a valid JSON array (no markdown fences, no prose).";
         let avoid_note = if avoid_names.is_empty() {
             String::new()
         } else {
-            format!("\nDo NOT reuse any of these names: {}", avoid_names.join(", "))
+            format!(
+                "\n- BANNED NAMES (already used — invent completely different names): {}",
+                avoid_names.join(", ")
+            )
         };
-        let seed_tag = &uuid::Uuid::new_v4().to_string()[..6];
+        let seed_tag = &uuid::Uuid::new_v4().to_string()[..8];
         let user_prompt = format!(
-            "Story title: {}\nGenre: {}\nPremise: {}\nGenerate exactly {} unique NPCs with diverse genders, personalities, descriptions, and social standings.{} [seed:{}]",
-            if story_title.trim().is_empty() { "Untitled Story" } else { story_title.trim() },
+            "Story Title: {clean_title}\nGenre: {}\nPremise: {clean_desc}\n\nCASTING DIRECTION (follow step by step):\n1. The user selected exactly {target} characters. Create {target} brand-new, realistic, culturally diverse first-and-last names that fit this story's setting. Do NOT invent cliché names or reuse names.{avoid_note}\n2. Gender mix: {gender_plan}. Assign each character's exact gender_type (\"Male\", \"Female\", or \"Non-binary\").\n3. For EACH character, build a distinct profile:\n   - handle: short lowercase username (no @)\n   - description: 1 vivid sentence about who they are in {clean_title}\n   - behavior: how they actually text on a phone (casual, dry, warm, blunt, teasing, chaotic — NEVER formal or corporate)\n   - starting_relation: mix across the cast (Stranger | Acquaintance | Friend | Best Friend | Rival | Crush | Ex)\n   - routine_preset: (Student | Night Owl | Athlete | Early Bird | Always Online)\n   - social_standing: (Low-key | Rising | Well-known | Popular | Influencer | Outsider | Inner Circle)\n   - secret_fact: 1 specific hidden secret tied to the premise\n4. Return ONLY a JSON array of exactly {target} objects with keys: name, handle, gender_type, description, behavior, starting_relation, routine_preset, social_standing, secret_fact.\n[variation:{seed_tag}]",
             genre.trim(),
-            if story_description.trim().is_empty() { "Social drama, friendships, rumors, and late-night texts." } else { story_description.trim() },
-            target,
-            avoid_note,
-            seed_tag
         );
-        let (res, attempted, latency) =
-            dispatch_story_llm(settings, system_prompt, &user_prompt, "root ::= .*", max_tokens, Some(0.88));
+        let (res, attempted, latency) = dispatch_story_llm(
+            settings,
+            system_prompt,
+            &user_prompt,
+            "root ::= .*",
+            max_tokens,
+            Some(0.92),
+        );
+        let mut seen_handles = std::collections::HashSet::new();
+        let mut out = Vec::new();
         if let Ok(ref raw) = res {
             if let Some(Value::Array(arr)) = extract_json_value(raw) {
-                let mut seen_handles = std::collections::HashSet::new();
-                let mut out = Vec::new();
                 for item in arr.into_iter().take(target) {
-                    let name = truncate_chars(item["name"].as_str().unwrap_or(""), 40);
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let raw_handle = item["handle"]
-                        .as_str()
-                        .unwrap_or("")
-                        .trim_start_matches('@')
-                        .to_ascii_lowercase()
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect::<String>();
-                    let mut handle = if raw_handle.is_empty() {
-                        name.to_ascii_lowercase()
-                            .chars()
-                            .filter(|c| c.is_ascii_alphanumeric())
-                            .take(14)
-                            .collect::<String>()
-                    } else {
-                        truncate_chars(&raw_handle, 20)
-                    };
-                    if handle.is_empty() {
-                        handle = format!("npc{}", out.len() + 1);
-                    }
-                    if !seen_handles.insert(handle.clone()) {
-                        handle = format!("{}{}", handle, out.len() + 1);
-                        seen_handles.insert(handle.clone());
-                    }
-
-                    let gender_type = truncate_chars(item["gender_type"].as_str().unwrap_or("Non-binary"), 28);
-                    let description = truncate_chars(item["description"].as_str().unwrap_or(""), 160);
-                    let behavior = truncate_chars(item["behavior"].as_str().unwrap_or(""), 160);
-                    let starting_relation = normalize_relation(item["starting_relation"].as_str().unwrap_or("Acquaintance"));
-                    let routine_preset = normalize_routine(item["routine_preset"].as_str().unwrap_or("Always Online"));
-                    let social_standing = truncate_chars(item["social_standing"].as_str().unwrap_or("Well-known"), 28);
-                    let secret_raw = truncate_chars(item["secret_fact"].as_str().unwrap_or(""), 140);
-                    let secret_fact = if secret_raw.is_empty() { None } else { Some(secret_raw) };
-
-                    out.push(GeneratedCastMember {
-                        name,
-                        handle,
-                        gender_type: if gender_type.is_empty() { "Non-binary".into() } else { gender_type },
-                        description,
-                        behavior,
-                        starting_relation,
-                        routine_preset,
-                        social_standing: if social_standing.is_empty() { "Well-known".into() } else { social_standing },
-                        secret_fact,
-                    });
-                }
-                if !out.is_empty() {
-                    if out.len() < target {
-                        let mut skip = avoid_lc.clone();
-                        for m in &out {
-                            skip.push(m.name.to_ascii_lowercase());
+                    if let Some(member) = parse_cast_member(&item, out.len(), &mut seen_handles) {
+                        let lower_name = member.name.to_ascii_lowercase();
+                        if !avoid_lc.contains(&lower_name)
+                            && !out.iter().any(|m: &GeneratedCastMember| m.name.eq_ignore_ascii_case(&member.name))
+                        {
+                            out.push(member);
                         }
-                        let extras = offline_generate_cast(genre, target - out.len(), &skip);
-                        out.extend(extras);
                     }
-                    return (
-                        out,
-                        GenMeta {
-                            source: attempted,
-                            latency_ms: latency,
-                            error: None,
-                        },
-                    );
                 }
             }
         }
+
+        // If the 1B model returned fewer than `target` characters, generate the missing ones 1-by-1
+        let mut retries = 0usize;
+        while out.len() < target && retries < 3 && res.is_ok() {
+            retries += 1;
+            let wanted_gender = if out.iter().filter(|m| m.gender_type.eq_ignore_ascii_case("Male")).count()
+                <= out.iter().filter(|m| m.gender_type.eq_ignore_ascii_case("Female")).count()
+            {
+                "Male"
+            } else {
+                "Female"
+            };
+            let used_names: Vec<String> = avoid_names
+                .iter()
+                .cloned()
+                .chain(out.iter().map(|m| m.name.clone()))
+                .collect();
+            let single_prompt = format!(
+                "Story: {clean_title} ({}) — {clean_desc}\nCreate 1 brand-new {wanted_gender} character NOT named: {}.\nReturn ONLY a JSON object with keys: name, handle, gender_type, description, behavior, starting_relation, routine_preset, social_standing, secret_fact.\n[variation:{}]",
+                genre.trim(),
+                used_names.join(", "),
+                &uuid::Uuid::new_v4().to_string()[..6],
+            );
+            if let (Ok(raw_one), _, _) = dispatch_story_llm(
+                settings,
+                "Respond ONLY with 1 valid JSON object (no markdown fences, no prose).",
+                &single_prompt,
+                "root ::= .*",
+                260,
+                Some(0.92),
+            ) {
+                if let Some(obj) = extract_json_object(&raw_one) {
+                    if let Some(member) = parse_cast_member(&obj, out.len(), &mut seen_handles) {
+                        if !used_names.iter().any(|n| n.eq_ignore_ascii_case(&member.name)) {
+                            out.push(member);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !out.is_empty() {
+            if out.len() < target {
+                let mut skip = avoid_lc.clone();
+                for m in &out {
+                    skip.push(m.name.to_ascii_lowercase());
+                }
+                let extras = offline_generate_cast(genre, target - out.len(), &skip);
+                out.extend(extras);
+            }
+            return (
+                out,
+                GenMeta {
+                    source: attempted,
+                    latency_ms: latency,
+                    error: None,
+                },
+            );
+        }
+
         let fallback_err = res.err().or_else(|| Some("Could not parse cast JSON array".into()));
         let cast = offline_generate_cast(genre, target, &avoid_lc);
         return (
             cast,
             GenMeta {
-                source: if attempted == "local_http" { "http_fallback".into() } else if attempted == "embedded_gguf" { "embedded_gguf_fallback".into() } else { "offline_sim".into() },
+                source: if attempted == "local_http" {
+                    "http_fallback".into()
+                } else if attempted == "embedded_gguf" {
+                    "embedded_gguf_fallback".into()
+                } else {
+                    "offline_sim".into()
+                },
                 latency_ms: latency,
                 error: fallback_err,
             },
@@ -1262,8 +1399,8 @@ fn offline_generate_cast(genre: &str, count: usize, avoid_names_lc: &[String]) -
     let pool: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
         (
             "Maya Lin", "mayalin", "Female", "Popular",
-            "Student council VP who seems to know every rumor before it hits the feed.",
-            "Polished and strategic in public, sharper and unfiltered in late-night DMs.",
+            "Student council VP who knows every rumor before it hits the feed.",
+            "Acts calm and unbothered in public, dry and sarcastic in private DMs. Always suspicious of new people.",
             "Acquaintance", "Early Bird",
             "She leaked last semester's group chat screenshot to protect a friend.",
         ),

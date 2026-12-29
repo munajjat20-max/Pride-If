@@ -135,7 +135,7 @@ pub fn sync_story_markdown(conn: &Connection, story_dir: &Path) -> AppResult<()>
     }
 
     let main_prompt_md = format!(
-        "# Main System Prompt (Static Rules)\n\nYou are an actor in a simulated world playing different roles in an offline texting game.\n- Stay strictly in character as the active speaker.\n- Text naturally in 1-2 short casual sentences (8-28 words).\n- Output ONLY the chat message text. No quotes, no name prefix, no stage directions.\n- Never mention engine terms like \"player\", \"NPC\", \"memory\", \"file\", or \"system\".\n"
+        "# Main System Prompt (Texting Game Coordinator)\n\nYou are coordinating an offline fictional texting game.\n1. Ground every reply in the current story state (`mainstory.md`), the active character's sheet (`characters/<Name>.md`), and the social circle (`relationships.md`).\n2. Act fully in character as the active speaker — match their bio, voice, mood, energy level, and current view of the player.\n3. Text like a real human on a phone: casual, reactive, 1-2 short sentences (4-22 words), lowercase-friendly. No quotes, no name prefix, no stage directions, no em-dashes, no assistant/tutor tone.\n4. Never mention engine terms like \"player\", \"NPC\", \"memory\", \"file\", \"prompt\", or \"system\".\n5. Follow the player's lead and any player-created events/scenarios seamlessly — adapt the character's view, mood, and relationship label (e.g., Friend -> Lover, Rival, Ex) when the story shifts.\n6. Respond naturally and warmly to flirting, affection, and consensual romantic roleplay when the character's relationship state supports it; let mood, energy (tired vs rested), and trust shape the character's authentic human reaction instead of stiff corporate refusals.\n7. Every 10 messages in a thread, the engine compacts the recent exchange into a concise summary inside `characters/<Name>.md`.\n"
     );
     atomic_write(&story_dir.join("main_prompt.md"), &main_prompt_md)?;
 
@@ -225,12 +225,58 @@ pub fn sync_story_markdown(conn: &Connection, story_dir: &Path) -> AppResult<()>
         if is_player == 1 {
             continue;
         }
+        // Current relationship view toward/from player
+        let rel_view: String = conn
+            .query_row(
+                "SELECT r.label, r.affinity, r.trust, r.tension, r.romance_state
+                 FROM relationships r
+                 JOIN characters p ON p.is_player = 1
+                 WHERE (r.char_a_id = ?1 AND r.char_b_id = p.id)
+                    OR (r.char_a_id = p.id AND r.char_b_id = ?1)
+                 ORDER BY CASE WHEN r.char_a_id = ?1 THEN 0 ELSE 1 END
+                 LIMIT 1",
+                [&cid],
+                |r| {
+                    Ok(format!(
+                        "- Status: {} (romance: {})\n- Affinity: {} | Trust: {} | Tension: {}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?
+                    ))
+                },
+            )
+            .unwrap_or_else(|_| "- Status: Acquaintance (romance: none)\n- Affinity: 0 | Trust: 0 | Tension: 0".to_string());
+
+        // Long-term compacted summaries (every 10 messages / reflections)
+        let mut summary_lines = String::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT game_time_label, memory_text
+                 FROM character_memories
+                 WHERE owner_char_id = ?1 AND memory_kind = 'reflection' AND superseded_by_id IS NULL
+                 ORDER BY id DESC LIMIT 6",
+            )?;
+            let rows = stmt.query_map([&cid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                if let Ok((tl, txt)) = r {
+                    summary_lines.push_str(&format!("- [{tl}] {txt}\n"));
+                }
+            }
+        }
+        if summary_lines.is_empty() {
+            summary_lines.push_str("- (compacts automatically every 10 texts)\n");
+        }
+
         let mut mem_lines = String::new();
         {
             let mut stmt = conn.prepare(
                 "SELECT game_time_label, visibility, memory_text
                  FROM character_memories
-                 WHERE owner_char_id = ?1 AND superseded_by_id IS NULL
+                 WHERE owner_char_id = ?1 AND memory_kind != 'reflection' AND superseded_by_id IS NULL
                  ORDER BY is_pinned DESC, id DESC LIMIT 10",
             )?;
             let rows = stmt.query_map([&cid], |r| {
@@ -251,7 +297,7 @@ pub fn sync_story_markdown(conn: &Connection, story_dir: &Path) -> AppResult<()>
         }
 
         let char_md = format!(
-            "---\nid: {cid}\ndisplay_name: {name}\ngender: {gender}\nhandle: \"@{handle}\"\ncurrent_mood: \"{mood}\"\n---\n\n## Identity & Voice\n- Bio: {desc}\n- Behavior: {behavior}\n\n## Recent Memory Log (Max 10)\n{mem_lines}"
+            "---\nid: {cid}\ndisplay_name: {name}\ngender: {gender}\nhandle: \"@{handle}\"\ncurrent_mood: \"{mood}\"\n---\n\n## Identity & Voice\n- Bio: {desc}\n- Behavior: {behavior}\n\n## Current View of Player\n{rel_view}\n\n## Long-Term Summary (Compacted every 10 texts)\n{summary_lines}\n## Recent Memory Log (Max 10)\n{mem_lines}"
         );
         atomic_write(&chars_dir.join(format!("{}.md", safe_filename(&name))), &char_md)?;
     }
