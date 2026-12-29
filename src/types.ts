@@ -401,6 +401,13 @@ export interface GeneratedCastMember {
   social_standing: string;
   secret_fact?: string | null;
 }
+
+export interface CastGenResponse {
+  cast: GeneratedCastMember[];
+  source: string;
+  error?: string | null;
+  latency_ms?: number | null;
+}
 export interface PlayerPersona {
   name: string;
   handle: string;

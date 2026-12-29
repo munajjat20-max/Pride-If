@@ -7,6 +7,7 @@ import type {
   BenchmarkResult,
   CharacterView,
   CheckpointView,
+  CastGenResponse,
   ClockState,
   CreateStoryPayload,
   DiscoveredModelFile,
@@ -14,7 +15,6 @@ import type {
   DmSendResult,
   DmThreadView,
   EngineSettings,
-  GeneratedCastMember,
   ImageEngineStatus,
   LivingStoryDocs,
   MemoryItemView,
@@ -37,8 +37,20 @@ export const api = {
   loadStory: (storyId: string) => invoke<StorySummary>("load_story", { storyId }),
   deleteStory: (storyId: string) => invoke<void>("delete_story", { storyId }),
   seedStarterPack: (packId: string) => invoke<StorySummary>("seed_starter_pack", { packId }),
-  generateStoryCast: (title: string, description: string, genre: string, count: number) =>
-    invoke<GeneratedCastMember[]>("generate_story_cast", { title, description, genre, count }),
+  generateStoryCast: (
+    title: string,
+    description: string,
+    genre: string,
+    count: number,
+    avoidNames?: string[]
+  ) =>
+    invoke<CastGenResponse>("generate_story_cast", {
+      title,
+      description,
+      genre,
+      count,
+      avoidNames,
+    }),
 
   getFeed: (limit = 40) => invoke<PostView[]>("get_feed", { limit }),
   createPost: (content: string, topicTag?: string) =>
@@ -135,6 +147,8 @@ export function formatEngineLabel(src: string): string {
       return "HTTP LLM";
     case "embedded_gguf":
       return "GGUF";
+    case "embedded_gguf_fallback":
+      return "GGUF Fallback";
     case "http_fallback":
       return "Fallback → Sim";
     case "scheduled":

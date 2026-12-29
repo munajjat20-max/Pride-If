@@ -35,15 +35,15 @@ body,
 }
 
 .blue-pill {
-  background-color: var(--accent-blue);
+  background-color: #3b6ef5;
   color: #ffffff;
   border-radius: 9999px;
   font-weight: 600;
-  box-shadow: 0 4px 20px rgba(47, 128, 237, 0.32);
+  box-shadow: none;
   transition: transform 0.12s ease, background-color 0.12s ease;
 }
 .blue-pill:active {
-  background-color: var(--accent-blue-hover);
+  background-color: #2f5ee0;
   transform: scale(0.985);
 }
 .blue-pill:disabled {

@@ -310,6 +310,36 @@ fn resolve_slot_and_path(settings: &EngineSettings, for_story: bool) -> Result<(
 
 /// Runs a multi-turn chat completion using the loaded GGUF's own embedded chat template
 /// (works across Qwen3, Spark 4B, Llama 3, Gemma, Mistral, etc.).
+pub fn generate_chat_with_embedded_gguf_temp(
+    settings: &EngineSettings,
+    roles: &[String],
+    contents: &[String],
+    max_tokens: u32,
+    json_stop: bool,
+    for_story: bool,
+    temperature_override: Option<f32>,
+) -> Result<String, String> {
+    if !is_embedded_enabled() {
+        return Err("Native JNI bridge is Android-only.".to_string());
+    }
+    let (slot, path, unload_after) = resolve_slot_and_path(settings, for_story)?;
+    let threads = settings.n_threads.clamp(1, 8);
+    let _ = mobile::load_slot(slot, path, settings.n_ctx, threads, settings.n_gpu_layers)?;
+    let temp = temperature_override.unwrap_or(settings.temperature).clamp(0.0, 1.5);
+    let res = mobile::generate_chat_slot(
+        slot,
+        roles,
+        contents,
+        max_tokens,
+        temp,
+        json_stop,
+    );
+    if unload_after {
+        let _ = mobile::unload_slot(slot);
+    }
+    res
+}
+
 pub fn generate_chat_with_embedded_gguf(
     settings: &EngineSettings,
     roles: &[String],
@@ -318,24 +348,7 @@ pub fn generate_chat_with_embedded_gguf(
     json_stop: bool,
     for_story: bool,
 ) -> Result<String, String> {
-    if !is_embedded_enabled() {
-        return Err("Native JNI bridge is Android-only.".to_string());
-    }
-    let (slot, path, unload_after) = resolve_slot_and_path(settings, for_story)?;
-    let threads = settings.n_threads.clamp(1, 8);
-    let _ = mobile::load_slot(slot, path, settings.n_ctx, threads, settings.n_gpu_layers)?;
-    let res = mobile::generate_chat_slot(
-        slot,
-        roles,
-        contents,
-        max_tokens,
-        settings.temperature,
-        json_stop,
-    );
-    if unload_after {
-        let _ = mobile::unload_slot(slot);
-    }
-    res
+    generate_chat_with_embedded_gguf_temp(settings, roles, contents, max_tokens, json_stop, for_story, None)
 }
 
 pub fn generate_with_embedded_gguf(
@@ -350,6 +363,19 @@ pub fn generate_with_embedded_gguf(
     generate_chat_with_embedded_gguf(settings, &roles, &contents, max_tokens, true, false)
 }
 
+pub fn generate_story_with_embedded_gguf_ex(
+    settings: &EngineSettings,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+    json_stop: bool,
+    temperature_override: Option<f32>,
+) -> Result<String, String> {
+    let roles = vec!["system".to_string(), "user".to_string()];
+    let contents = vec![system_prompt.to_string(), user_prompt.to_string()];
+    generate_chat_with_embedded_gguf_temp(settings, &roles, &contents, max_tokens, json_stop, true, temperature_override)
+}
+
 pub fn generate_story_with_embedded_gguf(
     settings: &EngineSettings,
     system_prompt: &str,
@@ -357,9 +383,7 @@ pub fn generate_story_with_embedded_gguf(
     max_tokens: u32,
     json_stop: bool,
 ) -> Result<String, String> {
-    let roles = vec!["system".to_string(), "user".to_string()];
-    let contents = vec![system_prompt.to_string(), user_prompt.to_string()];
-    generate_chat_with_embedded_gguf(settings, &roles, &contents, max_tokens, json_stop, true)
+    generate_story_with_embedded_gguf_ex(settings, system_prompt, user_prompt, max_tokens, json_stop, None)
 }
 
 pub fn generate_with_prebuilt_prompt(

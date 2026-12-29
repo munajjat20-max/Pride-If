@@ -113,8 +113,34 @@ pub fn sync_story_markdown(conn: &Connection, story_dir: &Path) -> AppResult<()>
         }
     }
 
+    let mut threads_md = String::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, title, status, progress_pct, objective_text FROM beats ORDER BY id ASC LIMIT 4",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for r in rows {
+            if let Ok((id, t, st, pct, obj)) = r {
+                threads_md.push_str(&format!("| T{id} | {t} | {st} | {pct}% | {obj} |\n"));
+            }
+        }
+    }
+
+    let main_prompt_md = format!(
+        "# Main System Prompt (Static Rules)\n\nYou are an actor in a simulated world playing different roles in an offline texting game.\n- Stay strictly in character as the active speaker.\n- Text naturally in 1-2 short casual sentences (8-28 words).\n- Output ONLY the chat message text. No quotes, no name prefix, no stage directions.\n- Never mention engine terms like \"player\", \"NPC\", \"memory\", \"file\", or \"system\".\n"
+    );
+    atomic_write(&story_dir.join("main_prompt.md"), &main_prompt_md)?;
+
     let mainstory = format!(
-        "---\ntitle: \"{title}\"\ngenre: {genre}\ndifficulty: {difficulty}\ncurrent_day: {}\nin_game_time: \"{}\"\ncurrent_arc: \"{active_arc}\"\npacing: {pacing}\ntension_level: {max_tension}\n---\n\n## Scenario Premise\n{description}\n\n## Active Direction\n{active_dir}\n\n## Scheduled Autonomous Events Queue\n| id | trigger_time | title | payload | status |\n| :--- | :--- | :--- | :--- | :--- |\n{events_md}\n## Key Recent Decisions\n{recap_md}",
+        "---\ntitle: \"{title}\"\ngenre: {genre}\ndifficulty: {difficulty}\ncurrent_day: {}\nin_game_time: \"{}\"\ncurrent_arc: \"{active_arc}\"\npacing: {pacing}\ntension_level: {max_tension}\n---\n\n## Scenario Premise\n{description}\n\n## Active Direction\n{active_dir}\n\n## Active Plot Threads (Max 4)\n| id | title | status | progress | next_beat |\n| :--- | :--- | :--- | ---: | :--- |\n{threads_md}\n## Scheduled Autonomous Events Queue\n| id | trigger_time | title | payload | status |\n| :--- | :--- | :--- | :--- | :--- |\n{events_md}\n## Key Recent Decisions\n{recap_md}",
         clock.game_day, clock.display_label
     );
     atomic_write(&story_dir.join("mainstory.md"), &mainstory)?;
@@ -129,6 +155,7 @@ pub fn sync_story_markdown(conn: &Connection, story_dir: &Path) -> AppResult<()>
 
     // 2. relationships.md (strictly directional one-way edges per Part 5.2)
     let mut edge_rows = String::new();
+    let mut conflicts_md = String::new();
     {
         let mut stmt = conn.prepare(
             "SELECT ca.name, cb.name, r.label, r.affinity, r.trust, r.tension
@@ -152,12 +179,20 @@ pub fn sync_story_markdown(conn: &Connection, story_dir: &Path) -> AppResult<()>
                 edge_rows.push_str(&format!(
                     "| {a} | {b} | {label} | {aff} | {trust} | {tension} |\n"
                 ));
+                if tension >= 50 {
+                    conflicts_md.push_str(&format!(
+                        "- {a} -> {b} ({label}, tension {tension})\n"
+                    ));
+                }
             }
         }
     }
+    if conflicts_md.is_empty() {
+        conflicts_md.push_str("- (none active yet)\n");
+    }
 
     let rel_md = format!(
-        "# Story Relationship Graph\n\n## Canonical Directional Edges (one-way source of truth)\n| from | to | type | affinity | trust | tension |\n| :--- | :--- | :--- | ---: | ---: | ---: |\n{edge_rows}"
+        "# Story Relationship Graph\n\n## Canonical Directional Edges (one-way source of truth)\n| from | to | type | affinity | trust | tension |\n| :--- | :--- | :--- | ---: | ---: | ---: |\n{edge_rows}\n## Active Cross-Character Conflicts (tension >= 50)\n{conflicts_md}"
     );
     atomic_write(&story_dir.join("relationships.md"), &rel_md)?;
 

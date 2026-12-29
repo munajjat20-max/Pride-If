@@ -42,6 +42,8 @@ pub struct DmGenInput<'a> {
     pub recent_history: &'a str,
     pub player_message: &'a str,
     pub was_asleep_breakthrough: bool,
+    pub story_direction_slice: &'a str,
+    pub rel_triangle_slice: &'a str,
 }
 
 pub struct DmGenOutput {
@@ -132,6 +134,26 @@ fn dispatch_llm(
     }
 }
 
+fn looks_degenerate(cleaned: &str, recent_npc: &[String]) -> bool {
+    let lc = cleaned.trim().to_ascii_lowercase();
+    if lc.is_empty() {
+        return true;
+    }
+    // Exact or near-exact repeat of any of last 3 NPC replies
+    if recent_npc.iter().any(|prev| !prev.is_empty() && (lc == *prev || prev.starts_with(&lc) && lc.len() > 14)) {
+        return true;
+    }
+    // Check garbled contraction artifacts like "it' thats" or orphan apostrophe-space
+    if cleaned.contains("' ")
+        && cleaned.chars().filter(|c| *c == '\'').count() == 1
+        && !lc.contains("s' ")
+        && !lc.contains("n' ")
+    {
+        return true;
+    }
+    false
+}
+
 fn dispatch_story_llm(
     settings: &EngineSettings,
     system_prompt: &str,
@@ -149,12 +171,13 @@ fn dispatch_story_llm(
             (res, "local_http".to_string(), Some(ms))
         }
         "embedded_gguf" => {
-            let res = local_gguf::generate_story_with_embedded_gguf(
+            let res = local_gguf::generate_story_with_embedded_gguf_ex(
                 settings,
                 system_prompt,
                 user_prompt,
                 max_tokens,
                 true,
+                temperature_override,
             );
             let ms = start.elapsed().as_millis() as u64;
             (res, "embedded_gguf".to_string(), Some(ms))
@@ -242,20 +265,40 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
             String::new()
         };
 
+        let recent_npc_replies: Vec<String> = turns
+            .iter()
+            .filter(|(is_ass, _)| *is_ass)
+            .rev()
+            .take(3)
+            .map(|(_, t)| t.trim().to_ascii_lowercase())
+            .collect();
+
+        let event_twist_line = if input.story_direction_slice.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\nActive story context: {}", truncate_chars(input.story_direction_slice.trim(), 220))
+        };
+        let rel_triangle_line = if input.rel_triangle_slice.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\nSocial circle: {}", truncate_chars(input.rel_triangle_slice.trim(), 220))
+        };
+
+        // Zero inline few-shot dialogue lines so 1B models never parrot them verbatim
         let chat_system = format!(
-            "You are {} (@{}), {}. {}\nPersonality: {}\nHow you sound (style only, do not reuse these lines):\nthem: hey\n{}: oh so you're alive\nthem: sorry, was busy\n{}: sure you were\nReply with your next text only, one or two short casual sentences.\nReact to what they just said first.\n\nYou and them: {}{}\nIt is {} {}.{}{}",
+            "You are {} (@{}), {}. {}\nPersonality: {}\nText naturally like a real person on a phone in 1 to 2 lively sentences (8-28 words).\nReact directly to what they just said with your own opinion, mood, or a follow-up question.\nCurrent vibe with them: {}{}\nTime: {} {}.{}{}{}{}",
             input.npc_name,
             input.npc_handle,
             input.npc_gender,
             input.npc_desc,
             input.npc_behavior,
-            npc_first,
-            npc_first,
             input.relation_label,
             remember_line,
             input.clock.weekday,
             input.clock.short_time,
             asleep_note,
+            event_twist_line,
+            rel_triangle_line,
             hook_line
         );
 
@@ -269,7 +312,7 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
         contents.push(input.player_message.trim().to_string());
 
         let start = Instant::now();
-        let res = local_gguf::generate_chat_with_embedded_gguf(
+        let mut res = local_gguf::generate_chat_with_embedded_gguf(
             settings,
             &roles,
             &contents,
@@ -277,6 +320,30 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
             false,
             false,
         );
+        // Anti-loop & degenerate-reply retry once at slightly warmer temp
+        if let Ok(ref raw_first) = res {
+            let probe = strip_think_blocks(raw_first)
+                .trim_matches(|c: char| c == '`' || c == '"' || c.is_whitespace())
+                .to_string();
+            if looks_degenerate(&probe, &recent_npc_replies) {
+                let mut retry_contents = contents.clone();
+                if let Some(last) = retry_contents.last_mut() {
+                    last.push_str("\n(Give a fresh, different reply—react specifically to their last message.)");
+                }
+                let retry_temp = (settings.temperature + 0.18).clamp(0.85, 1.15);
+                if let Ok(raw_retry) = local_gguf::generate_chat_with_embedded_gguf_temp(
+                    settings,
+                    &roles,
+                    &retry_contents,
+                    120,
+                    false,
+                    false,
+                    Some(retry_temp),
+                ) {
+                    res = Ok(raw_retry);
+                }
+            }
+        }
         let latency = Some(start.elapsed().as_millis() as u64);
         if let Ok(raw) = res {
             let mut cleaned = strip_think_blocks(&raw)
@@ -314,13 +381,14 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
                     );
                     let mut p2_settings = settings.clone();
                     p2_settings.temperature = 0.15;
-                    if let Ok(p2_raw) = local_gguf::generate_chat_with_embedded_gguf(
+                    if let Ok(p2_raw) = local_gguf::generate_chat_with_embedded_gguf_temp(
                         &p2_settings,
                         &["system".into(), "user".into()],
                         &[p2_sys, p2_usr],
                         96,
                         true,
                         false,
+                        Some(0.15),
                     ) {
                         if let Some(obj) = extract_json_object(&p2_raw) {
                             match obj.get("feeling_change").and_then(|v| v.as_str()).unwrap_or("same") {
@@ -1040,20 +1108,35 @@ pub fn generate_cast(
     story_description: &str,
     genre: &str,
     count: usize,
+    avoid_names: &[String],
 ) -> (Vec<GeneratedCastMember>, GenMeta) {
     let target = count.clamp(1, 12);
+    let avoid_lc: Vec<String> = avoid_names
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let max_tokens = ((target as u32) * 160).clamp(520, 1500);
 
     if settings.mode == "local_http" || settings.mode == "embedded_gguf" {
         let system_prompt = "You are a character designer for an interactive social narrative simulator. Respond ONLY as a JSON array of character objects. Every object must have keys: name, handle (lowercase alphanumeric/underscore, no @), gender_type (Male|Female|Non-binary|or custom string), description (1 short vivid bio sentence), behavior (personality, texting style, flaws), starting_relation (Stranger|Acquaintance|Friend|Best Friend|Rival|Crush|Ex), routine_preset (Student|Night Owl|Athlete|Early Bird|Always Online), social_standing (Low-key|Rising|Well-known|Popular|Influencer|Outsider|Inner Circle), secret_fact (short hidden detail or empty string). Make every character distinct.";
+        let avoid_note = if avoid_names.is_empty() {
+            String::new()
+        } else {
+            format!("\nDo NOT reuse any of these names: {}", avoid_names.join(", "))
+        };
+        let seed_tag = &uuid::Uuid::new_v4().to_string()[..6];
         let user_prompt = format!(
-            "Story title: {}\nGenre: {}\nPremise: {}\nGenerate exactly {} unique NPCs with diverse genders, personalities, descriptions, and social standings.",
+            "Story title: {}\nGenre: {}\nPremise: {}\nGenerate exactly {} unique NPCs with diverse genders, personalities, descriptions, and social standings.{} [seed:{}]",
             if story_title.trim().is_empty() { "Untitled Story" } else { story_title.trim() },
             genre.trim(),
             if story_description.trim().is_empty() { "Social drama, friendships, rumors, and late-night texts." } else { story_description.trim() },
-            target
+            target,
+            avoid_note,
+            seed_tag
         );
         let (res, attempted, latency) =
-            dispatch_story_llm(settings, system_prompt, &user_prompt, "root ::= .*", 700, Some(0.85));
+            dispatch_story_llm(settings, system_prompt, &user_prompt, "root ::= .*", max_tokens, Some(0.88));
         if let Ok(ref raw) = res {
             if let Some(Value::Array(arr)) = extract_json_value(raw) {
                 let mut seen_handles = std::collections::HashSet::new();
@@ -1111,7 +1194,11 @@ pub fn generate_cast(
                 }
                 if !out.is_empty() {
                     if out.len() < target {
-                        let extras = offline_generate_cast(genre, target - out.len(), out.len());
+                        let mut skip = avoid_lc.clone();
+                        for m in &out {
+                            skip.push(m.name.to_ascii_lowercase());
+                        }
+                        let extras = offline_generate_cast(genre, target - out.len(), &skip);
                         out.extend(extras);
                     }
                     return (
@@ -1126,11 +1213,11 @@ pub fn generate_cast(
             }
         }
         let fallback_err = res.err().or_else(|| Some("Could not parse cast JSON array".into()));
-        let cast = offline_generate_cast(genre, target, 0);
+        let cast = offline_generate_cast(genre, target, &avoid_lc);
         return (
             cast,
             GenMeta {
-                source: if attempted == "local_http" { "http_fallback".into() } else { "offline_sim".into() },
+                source: if attempted == "local_http" { "http_fallback".into() } else if attempted == "embedded_gguf" { "embedded_gguf_fallback".into() } else { "offline_sim".into() },
                 latency_ms: latency,
                 error: fallback_err,
             },
@@ -1138,7 +1225,7 @@ pub fn generate_cast(
     }
 
     (
-        offline_generate_cast(genre, target, 0),
+        offline_generate_cast(genre, target, &avoid_lc),
         GenMeta {
             source: "offline_sim".into(),
             latency_ms: None,
@@ -1171,7 +1258,7 @@ fn normalize_routine(raw: &str) -> String {
     .to_string()
 }
 
-fn offline_generate_cast(genre: &str, count: usize, seed_offset: usize) -> Vec<GeneratedCastMember> {
+fn offline_generate_cast(genre: &str, count: usize, avoid_names_lc: &[String]) -> Vec<GeneratedCastMember> {
     let pool: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
         (
             "Maya Lin", "mayalin", "Female", "Popular",
@@ -1266,11 +1353,30 @@ fn offline_generate_cast(genre: &str, count: usize, seed_offset: usize) -> Vec<G
         _ => "",
     };
 
+    // UUID-seeded Fisher-Yates shuffle so fallback casts aren't always Maya/Devon/Sora/Caleb
+    let mut indices: Vec<usize> = (0..pool.len()).collect();
+    let seed_bytes = *uuid::Uuid::new_v4().as_bytes();
+    let mut rng_state = u64::from_le_bytes([
+        seed_bytes[0], seed_bytes[1], seed_bytes[2], seed_bytes[3],
+        seed_bytes[4], seed_bytes[5], seed_bytes[6], seed_bytes[7],
+    ]);
+    for i in (1..indices.len()).rev() {
+        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let j = (rng_state as usize) % (i + 1);
+        indices.swap(i, j);
+    }
+    let filtered: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&i| !avoid_names_lc.contains(&pool[i].0.to_ascii_lowercase()))
+        .collect();
+    let order = if filtered.is_empty() { indices } else { filtered };
+
     (0..count)
         .map(|i| {
-            let entry = pool[(i + seed_offset) % pool.len()];
-            let suffix = if i + seed_offset >= pool.len() {
-                format!("{}", ((i + seed_offset) / pool.len()) + 1)
+            let entry = pool[order[i % order.len()]];
+            let suffix = if i >= order.len() {
+                format!("{}", (i / order.len()) + 1)
             } else {
                 String::new()
             };
@@ -1287,6 +1393,104 @@ fn offline_generate_cast(genre: &str, count: usize, seed_offset: usize) -> Vec<G
             }
         })
         .collect()
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct InitialEdgeDraft {
+    pub from_name: String,
+    pub to_name: String,
+    pub affinity: i64,
+    pub trust: i64,
+    pub tension: i64,
+    pub label: String,
+}
+
+/// Pass 0: Generates an asymmetric social web of NPC<->NPC edges plus reverse NPC->Player edges.
+pub fn generate_initial_relationships(
+    settings: &EngineSettings,
+    story_title: &str,
+    story_desc: &str,
+    player_name: &str,
+    cast_names: &[String],
+) -> Vec<InitialEdgeDraft> {
+    if cast_names.len() < 2 {
+        return Vec::new();
+    }
+    if settings.mode == "local_http" || settings.mode == "embedded_gguf" {
+        let sys = "Return ONLY a JSON array of directional social edges between characters. Each object: from, to, affinity (-100..100), trust (-100..100), tension (0..100), label (short role like Friends, Rivals, Distrust, Allies, Crush, Cautious). Include NPC-to-NPC rivalries/alliances and reverse NPC-to-player impressions.";
+        let usr = format!(
+            "Story: {} — {}\nPlayer: {}\nNPCs: {}\nGenerate 4 to 8 directional edges.",
+            story_title,
+            story_desc,
+            player_name,
+            cast_names.join(", ")
+        );
+        let (res, _, _) = dispatch_story_llm(settings, sys, &usr, "root ::= .*", 480, Some(0.65));
+        if let Ok(raw) = res {
+            if let Some(Value::Array(arr)) = extract_json_value(&raw) {
+                let valid_lc: std::collections::HashSet<String> = cast_names
+                    .iter()
+                    .chain(std::iter::once(&player_name.to_string()))
+                    .map(|n| n.trim().to_ascii_lowercase())
+                    .collect();
+                let mut out = Vec::new();
+                for item in arr.into_iter().take(12) {
+                    let from_name = item["from"].as_str().unwrap_or("").trim().to_string();
+                    let to_name = item["to"].as_str().unwrap_or("").trim().to_string();
+                    if from_name.is_empty()
+                        || to_name.is_empty()
+                        || from_name.eq_ignore_ascii_case(&to_name)
+                        || !valid_lc.contains(&from_name.to_ascii_lowercase())
+                        || !valid_lc.contains(&to_name.to_ascii_lowercase())
+                    {
+                        continue;
+                    }
+                    out.push(InitialEdgeDraft {
+                        from_name,
+                        to_name,
+                        affinity: clamp_i64(item["affinity"].as_i64().unwrap_or(10), -100, 100),
+                        trust: clamp_i64(item["trust"].as_i64().unwrap_or(10), -100, 100),
+                        tension: clamp_i64(item["tension"].as_i64().unwrap_or(20), 0, 100),
+                        label: truncate_chars(item["label"].as_str().unwrap_or("Acquaintance"), 24),
+                    });
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+
+    // Deterministic asymmetric triangle fallback so the graph is never isolated spokes
+    let mut out = Vec::new();
+    for i in 0..cast_names.len() {
+        let next = (i + 1) % cast_names.len();
+        if i != next {
+            let (aff, tr, ten, lbl) = if i % 2 == 0 {
+                (-35, -25, 62, "Rivals")
+            } else {
+                (42, 30, 18, "Allies")
+            };
+            out.push(InitialEdgeDraft {
+                from_name: cast_names[i].clone(),
+                to_name: cast_names[next].clone(),
+                affinity: aff,
+                trust: tr,
+                tension: ten,
+                label: lbl.to_string(),
+            });
+        }
+        // Asymmetric reverse edge NPC -> Player
+        out.push(InitialEdgeDraft {
+            from_name: cast_names[i].clone(),
+            to_name: player_name.to_string(),
+            affinity: 12 - (i as i64 * 4),
+            trust: 8,
+            tension: 20 + (i as i64 * 7),
+            label: if i == 0 { "Curious" } else { "Cautious" }.to_string(),
+        });
+    }
+    out
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScriptedEventDraft {
@@ -1305,6 +1509,7 @@ pub struct UserEventEvaluation {
     pub final_description: String,
     pub pivot_updates: Vec<(i64, String, String)>, // (event_id, new_title, new_desc)
     pub source: String,
+    pub error: Option<String>,
 }
 
 pub fn generate_ten_day_script(
@@ -1409,6 +1614,8 @@ pub fn evaluate_user_event(
     event_desc: &str,
     upcoming_events: &[(i64, String, String)],
 ) -> UserEventEvaluation {
+    let mut llm_err: Option<String> = None;
+    let mut attempted_src = "offline_sim".to_string();
     if settings.mode == "local_http" || settings.mode == "embedded_gguf" {
         let upcoming_block = if upcoming_events.is_empty() {
             "(none)".to_string()
@@ -1419,73 +1626,87 @@ pub fn evaluate_user_event(
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let sys = "You are the AI Story Director. The player wants to add a custom event to the story. Decide if it fits naturally ('accepted'), needs a minor grounding tweak to fit the world ('adapted'), or creates a major plot twist that reshapes upcoming events ('pivoted'). Respond ONLY as JSON with keys: verdict (accepted|adapted|pivoted), director_note (1 short sentence explaining how the story adapts), final_title, final_description, pivot_updates (array of {id, title, description} for any upcoming events you want to rewrite to follow the player's flow, or empty array).";
+        let sys = "You are the AI Story Director. Respond ONLY with a compact JSON object (no prose): {\"verdict\":\"accepted|adapted|pivoted\",\"director_note\":\"1 short sentence\",\"final_title\":\"...\",\"final_description\":\"...\",\"pivot_updates\":[{\"id\":1,\"title\":\"...\",\"description\":\"...\"}]}";
         let usr = format!(
             "Story: {} — {}\nCurrent Day: {}\nPlayer proposed event: {} — {}\nUpcoming scripted events:\n{}",
             story_title, story_desc, current_day, event_title, event_desc, upcoming_block
         );
-        let (res, source, _) = dispatch_story_llm(settings, sys, &usr, "root ::= .*", 320, Some(0.6));
-        if let Ok(raw) = res {
-            if let Some(obj) = extract_json_object(&raw) {
-                let raw_verdict = obj["verdict"].as_str().unwrap_or("accepted").to_ascii_lowercase();
-                let verdict = match raw_verdict.as_str() {
-                    "adapted" => "adapted",
-                    "pivoted" => "pivoted",
-                    _ => "accepted",
-                }
-                .to_string();
-                let director_note = truncate_chars(
-                    obj["director_note"]
-                        .as_str()
-                        .unwrap_or("Integrated into the active story timeline."),
-                    200,
-                );
-                let final_title = truncate_chars(
-                    obj["final_title"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(event_title),
-                    64,
-                );
-                let final_description = truncate_chars(
-                    obj["final_description"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(event_desc),
-                    220,
-                );
-                let mut pivot_updates = Vec::new();
-                if let Some(arr) = obj.get("pivot_updates").and_then(|v| v.as_array()) {
-                    for p in arr.iter().take(4) {
-                        if let Some(id) = p["id"].as_i64() {
-                            let nt = truncate_chars(p["title"].as_str().unwrap_or(""), 64);
-                            let nd = truncate_chars(p["description"].as_str().unwrap_or(""), 180);
-                            if !nt.is_empty() && !nd.is_empty() {
-                                pivot_updates.push((id, nt, nd));
+        let (res, source, _) = dispatch_story_llm(settings, sys, &usr, "root ::= .*", 480, Some(0.30));
+        attempted_src = source.clone();
+        match res {
+            Ok(raw) => {
+                if let Some(obj) = extract_json_object(&raw) {
+                    let raw_verdict = obj["verdict"].as_str().unwrap_or("accepted").to_ascii_lowercase();
+                    let verdict = match raw_verdict.as_str() {
+                        "adapted" => "adapted",
+                        "pivoted" => "pivoted",
+                        _ => "accepted",
+                    }
+                    .to_string();
+                    let director_note = truncate_chars(
+                        obj["director_note"]
+                            .as_str()
+                            .unwrap_or("Integrated into the active story timeline."),
+                        200,
+                    );
+                    let final_title = truncate_chars(
+                        obj["final_title"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(event_title),
+                        64,
+                    );
+                    let final_description = truncate_chars(
+                        obj["final_description"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(event_desc),
+                        220,
+                    );
+                    let mut pivot_updates = Vec::new();
+                    if let Some(arr) = obj.get("pivot_updates").and_then(|v| v.as_array()) {
+                        for p in arr.iter().take(4) {
+                            if let Some(id) = p["id"].as_i64() {
+                                let nt = truncate_chars(p["title"].as_str().unwrap_or(""), 64);
+                                let nd = truncate_chars(p["description"].as_str().unwrap_or(""), 180);
+                                if !nt.is_empty() && !nd.is_empty() {
+                                    pivot_updates.push((id, nt, nd));
+                                }
                             }
                         }
                     }
+                    return UserEventEvaluation {
+                        verdict,
+                        director_note,
+                        final_title,
+                        final_description,
+                        pivot_updates,
+                        source,
+                        error: None,
+                    };
                 }
-                return UserEventEvaluation {
-                    verdict,
-                    director_note,
-                    final_title,
-                    final_description,
-                    pivot_updates,
-                    source,
-                };
+                llm_err = Some("Director returned invalid JSON".to_string());
+            }
+            Err(e) => {
+                llm_err = Some(e);
             }
         }
     }
 
     // Smart deterministic reconciliation when offline or fallback
     let lower = format!("{} {}", event_title, event_desc).to_ascii_lowercase();
-    let big_twist = lower.contains("expel")
-        || lower.contains("fight")
-        || lower.contains("reveal")
-        || lower.contains("party")
-        || lower.contains("leave")
-        || lower.contains("secret")
-        || lower.contains("breakup")
-        || lower.contains("fire")
-        || lower.contains("attack");
+    let big_twist = [
+        "expel", "fight", "reveal", "party", "leave", "secret", "breakup", "fire", "attack",
+        "order", "obey", "listen", "date", "hate", "love", "rival", "crush", "friend", "rule",
+        "twist", "must",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let fallback_source = if attempted_src == "embedded_gguf" {
+        "embedded_gguf_fallback"
+    } else if attempted_src == "local_http" {
+        "http_fallback"
+    } else {
+        "offline_sim"
+    }
+    .to_string();
 
     if big_twist && !upcoming_events.is_empty() {
         let mut updates = Vec::new();
@@ -1509,7 +1730,8 @@ pub fn evaluate_user_event(
             final_title: truncate_chars(event_title, 64),
             final_description: truncate_chars(event_desc, 220),
             pivot_updates: updates,
-            source: "offline_sim".into(),
+            source: fallback_source,
+            error: llm_err,
         }
     } else {
         UserEventEvaluation {
@@ -1521,7 +1743,8 @@ pub fn evaluate_user_event(
             final_title: truncate_chars(event_title, 64),
             final_description: truncate_chars(event_desc, 220),
             pivot_updates: Vec::new(),
-            source: "offline_sim".into(),
+            source: fallback_source,
+            error: llm_err,
         }
     }
 }

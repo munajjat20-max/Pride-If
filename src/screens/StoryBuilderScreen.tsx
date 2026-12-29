@@ -179,13 +179,17 @@ export function StoryBuilderScreen({
     setErr(null);
     setCastFeedback(null);
     try {
-      const generated = await api.generateStoryCast(
+      const existingNames = characters
+        .map((c) => c.name.trim())
+        .filter((n) => n.length > 0);
+      const res = await api.generateStoryCast(
         title.trim() || `${genre} Story`,
         description.trim() || `A ${genre} social narrative with rivalries, friendships, and secrets.`,
         genre,
-        castCount
+        castCount,
+        existingNames
       );
-      const mapped: NpcForm[] = generated.map((g) => {
+      const mapped: NpcForm[] = res.cast.map((g) => {
         const isStdGender = GENDER_OPTIONS.slice(0, 3).includes(g.gender_type);
         return {
           name: g.name,
@@ -202,7 +206,15 @@ export function StoryBuilderScreen({
       });
       setCharacters(mapped);
       setExpandedIdx(0);
-      setCastFeedback(`Generated ${mapped.length} characters — tap any card to tweak.`);
+      const srcLabel =
+        res.source === "embedded_gguf"
+          ? "GGUF"
+          : res.source === "local_http"
+          ? "HTTP LLM"
+          : res.source === "embedded_gguf_fallback" || res.source === "http_fallback"
+          ? `Fallback → Sim (${res.error || "parse failed"})`
+          : "Offline Sim";
+      setCastFeedback(`Generated ${mapped.length} characters via ${srcLabel} — tap any card to tweak.`);
     } catch (e) {
       setErr(String(e));
     } finally {

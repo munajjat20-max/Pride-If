@@ -809,6 +809,9 @@ pub fn send_dm(
         delayed_note,
         active_beat_info,
         blank_ctx,
+        story_direction_slice,
+        rel_triangle_slice,
+        player_action_count,
     ) = {
         let guard = state.active.lock().map_err(|_| AppError::Engine("Lock poisoned".into()))?;
         let active = guard.as_ref().ok_or(AppError::NoActiveStory)?;
@@ -947,7 +950,34 @@ pub fn send_dm(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok();
-        let blank_ctx = collect_blank_slate_context(conn)?;
+        let player_action_count: i64 = conn
+            .query_row("SELECT player_action_count FROM story_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap_or(0);
+        // Only run blank slate profile update every 8th action to avoid wasting CPU passes
+        let blank_ctx = if player_action_count % 8 == 0 {
+            collect_blank_slate_context(conn)?
+        } else {
+            None
+        };
+
+        // Inject last 2 fired custom twists / active events into DM prompt (closed loop)
+        let mut active_events = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT title, description FROM scheduled_events WHERE is_fired = 1 ORDER BY id DESC LIMIT 2",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(format!("{}: {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for r in rows.flatten() {
+                    active_events.push(r);
+                }
+            }
+        }
+        let story_direction_slice = active_events.join(" | ");
+
+        // Inject 1-hop relationship triangle edges touching this NPC
+        let rel_edges = crate::db::relationships::fetch_prompt_edges(conn, &player_id, &npc_id, 6);
+        let rel_triangle_slice = crate::db::relationships::format_prompt_edges_compact(&rel_edges);
 
         (
             active.story_id.clone(),
@@ -955,7 +985,7 @@ pub fn send_dm(
             npc_id, npc_name, npc_handle, npc_gender, npc_desc, npc_behavior,
             affinity, trust, tension, romance_state, rel_label, clock, player_msg_view,
             memories_block, first_mem_hint, hist_lines.join("\n"), asleep_breakthrough, delayed_note,
-            active_beat_info, blank_ctx,
+            active_beat_info, blank_ctx, story_direction_slice, rel_triangle_slice, player_action_count,
         )
     };
 
@@ -981,14 +1011,21 @@ pub fn send_dm(
             recent_history: &recent_history,
             player_message: &clean_text,
             was_asleep_breakthrough: asleep_breakthrough,
+            story_direction_slice: &story_direction_slice,
+            rel_triangle_slice: &rel_triangle_slice,
         },
     );
     let engine_source = gen.meta.source.clone();
     state.record_telemetry(&gen.meta.source, gen.meta.latency_ms, gen.meta.error.clone());
 
-    let arc_eval = if gen.importance >= 5 {
+    // Throttle arc evaluation to every 4th meaningful DM turn or big emotional shift; cap delta at +10
+    let big_shift = gen.affinity_delta.abs() >= 8 || gen.tension_delta.abs() >= 8;
+    let arc_eval = if (player_action_count % 4 == 0 || big_shift) && gen.importance >= 5 {
         active_beat_info.as_ref().map(|(bt, obj)| {
-            evaluate_arc_progress(&settings, bt, obj, &gen.new_memory, 12)
+            let mut ev = evaluate_arc_progress(&settings, bt, obj, &gen.new_memory, 6);
+            ev.delta_progress = ev.delta_progress.clamp(0, 10);
+            ev.trigger_alt_path = false;
+            ev
         })
     } else {
         None
@@ -1115,8 +1152,8 @@ pub fn send_dm(
     }
 
     let (delta_p, recap_b, trigger_alt) = match arc_eval {
-        Some(ev) => (ev.delta_progress, ev.recap_bullet, ev.trigger_alt_path),
-        None => (if gen.importance >= 6 { 12 } else { 5 }, None, false),
+        Some(ev) => (ev.delta_progress.clamp(0, 10), ev.recap_bullet, ev.trigger_alt_path),
+        None => (if gen.importance >= 6 { 6 } else { 2 }, None, false),
     };
     let beat_advanced_to = check_and_advance_beat(
         conn,
@@ -1550,6 +1587,61 @@ pub fn propose_user_event(
         pivoted_count += changed as i64;
     }
 
+    state.record_telemetry(&eval.source, None, eval.error.clone());
+
+    let event_text = format!("{} — {}", eval.final_title, eval.final_description);
+    let beat_id: i64 = conn
+        .query_row("SELECT current_beat_id FROM story_meta LIMIT 1", [], |r| r.get(0))
+        .unwrap_or(1);
+    let _ = conn.execute(
+        "INSERT INTO story_recap (beat_id, game_day, game_time_label, created_at_min, bullet_text)
+         VALUES (?1,?2,?3,?4,?5)",
+        params![
+            beat_id,
+            clock.game_day,
+            clock.display_label,
+            clock.elapsed_minutes,
+            format!("Player Twist: {}", event_text),
+        ],
+    );
+
+    // Match EVERY NPC whose full name or first name appears in title/description and pin a memory
+    let lower_ev = event_text.to_ascii_lowercase();
+    let mut matched_npcs: Vec<(String, String)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT id, name FROM characters WHERE is_player = 0") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (nid, nname) in rows.flatten() {
+                let nl = nname.to_ascii_lowercase();
+                let first = nl.split_whitespace().next().unwrap_or("");
+                if (!nl.is_empty() && lower_ev.contains(&nl))
+                    || (first.len() >= 3 && lower_ev.contains(first))
+                {
+                    matched_npcs.push((nid, nname));
+                }
+            }
+        }
+    }
+    for (nid, _) in &matched_npcs {
+        let _ = insert_memory(
+            conn,
+            NewMemory {
+                owner_char_id: nid,
+                subject_char_id: Some(nid),
+                clock: &clock,
+                location: Some(&clean_loc),
+                memory_kind: "pinned",
+                visibility: "private_pair",
+                confidence: 1.0,
+                importance: 9,
+                emotional_salience: 0.8,
+                is_pinned: true,
+                source_event_id: None,
+                source_type: "event",
+                memory_text: &format!("Active story twist: {}", eval.final_description),
+            },
+        );
+    }
+
     if fired_now {
         let actors = serde_json::to_string(&vec!["Story Event"])?;
         conn.execute(
@@ -1557,24 +1649,31 @@ pub fn propose_user_event(
              VALUES ('event', ?1, ?2, ?3, ?4, ?5, 0)",
             params![
                 actors,
-                format!("{} — {}", eval.final_title, eval.final_description),
+                event_text,
                 clock.game_day,
                 clock.display_label,
                 clock.elapsed_minutes
             ],
         )?;
 
-        if let Some((npc_id, npc_name)) = &first_npc {
-            let reaction_text = format!(
-                "Wait did everyone just hear about {}? {} ({})",
-                eval.final_title, eval.final_description, clean_loc
-            );
-            conn.execute(
-                "INSERT INTO posts (author_id, content, mood, topic_tag, game_day, game_time_label, created_at_min, likes_count, replies_count, reposts_count, is_player_liked, is_player_reposted, is_player_bookmarked)
-                 VALUES (?1, ?2, 'excited', 'Event', ?3, ?4, ?5, 14, 0, 2, 0, 0, 0)",
-                params![npc_id, reaction_text, clock.game_day, clock.display_label, clock.elapsed_minutes],
-            )?;
-            let _ = npc_name;
+        // Only post to public feed if the event isn't a private dynamic ("listen to my orders", etc.)
+        let is_private_twist = lower_ev.contains("listen to my")
+            || lower_ev.contains("obey")
+            || lower_ev.contains("secret")
+            || lower_ev.contains("private")
+            || lower_ev.contains("orders");
+        if !is_private_twist {
+            if let Some((npc_id, _npc_name)) = &first_npc {
+                let reaction_text = format!(
+                    "Heads up — {} is happening ({}): {}",
+                    eval.final_title, clean_loc, eval.final_description
+                );
+                let _ = conn.execute(
+                    "INSERT INTO posts (author_id, content, mood, topic_tag, game_day, game_time_label, created_at_min, likes_count, reposts_count, is_bookmarked, is_player_liked, is_player_reposted, is_gossip_post)
+                     VALUES (?1, ?2, 'excited', 'Event', ?3, ?4, ?5, 14, 2, 0, 0, 0, 0)",
+                    params![npc_id, reaction_text, clock.game_day, clock.display_label, clock.elapsed_minutes],
+                );
+            }
         }
     }
 

@@ -303,6 +303,8 @@ pub fn run_advance_time_inner(
                 recent_history: &job.recent_history,
                 player_message: &job.last_player_msg,
                 was_asleep_breakthrough: false,
+                story_direction_slice: "",
+                rel_triangle_slice: "",
             },
         );
         last_source = gen.meta.source.clone();

@@ -102,6 +102,7 @@ pub fn initialize_story_db(
     payload: &CreateStoryPayload,
     custom_beats: Option<&[GeneratedBeat]>,
     script_events: Option<&[crate::ai::engine::ScriptedEventDraft]>,
+    initial_edges: Option<&[crate::ai::engine::InitialEdgeDraft]>,
 ) -> AppResult<Connection> {
     if payload.title.trim().is_empty() {
         return Err(AppError::Validation("Story title is required.".into()));
@@ -187,6 +188,10 @@ pub fn initialize_story_db(
 
     let mut first_npc_id = None;
     let mut first_npc_name = None;
+    let mut name_to_id: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    name_to_id.insert(player_name.to_ascii_lowercase(), player_id.clone());
+    name_to_id.insert("player".to_string(), player_id.clone());
+    name_to_id.insert("you".to_string(), player_id.clone());
 
     for (idx, c) in payload.characters.iter().enumerate() {
         if c.name.trim().is_empty() {
@@ -324,8 +329,30 @@ pub fn initialize_story_db(
         }
 
         if first_npc_id.is_none() {
-            first_npc_id = Some(cid);
+            first_npc_id = Some(cid.clone());
             first_npc_name = Some(c.name.trim().to_string());
+        }
+        name_to_id.insert(c.name.trim().to_ascii_lowercase(), cid.clone());
+    }
+
+    // Pass 0: seed NPC<->NPC edges & asymmetric reverse NPC->Player edges
+    if let Some(edges) = initial_edges {
+        for e in edges {
+            let from_id = name_to_id.get(&e.from_name.trim().to_ascii_lowercase());
+            let to_id = name_to_id.get(&e.to_name.trim().to_ascii_lowercase());
+            if let (Some(fid), Some(tid)) = (from_id, to_id) {
+                let _ = crate::db::relationships::upsert_relationship_edge(
+                    &conn,
+                    fid,
+                    tid,
+                    e.affinity,
+                    e.trust,
+                    e.tension,
+                    Some(&e.label),
+                    "none",
+                    0,
+                );
+            }
         }
     }
 
@@ -412,8 +439,16 @@ pub fn initialize_story_db(
             &owned_fallback
         }
     };
+    // Subtract story start minute-of-day so Day 0 16:00 from 07:30 shows ~8h 30m (not 15h 30m)
+    let start_mod: i64 = chrono::NaiveDateTime::parse_from_str(&start_iso, "%Y-%m-%dT%H:%M:%S")
+        .map(|dt| {
+            use chrono::Timelike;
+            (dt.hour() as i64) * 60 + (dt.minute() as i64)
+        })
+        .unwrap_or(7 * 60 + 30);
     for ev in events_slice {
-        let trigger_min = (ev.day_offset * 1440) + (ev.hour * 60);
+        let raw_min = (ev.day_offset * 1440) + (ev.hour * 60) - start_mod;
+        let trigger_min = raw_min.max(if ev.day_offset == 0 { 15 } else { 0 });
         conn.execute(
             "INSERT INTO scheduled_events (title, description, location, trigger_at_min, participants_json, is_fired)
              VALUES (?1,?2,?3,?4,?5,0)",
@@ -511,6 +546,19 @@ pub fn create_story(
         &cast_names_for_ai,
     );
 
+    let player_name_for_ai = if payload.player.is_blank_slate || payload.player.name.trim().is_empty() {
+        "You"
+    } else {
+        payload.player.name.trim()
+    };
+    let initial_edges = crate::ai::engine::generate_initial_relationships(
+        &settings,
+        payload.title.trim(),
+        payload.description.trim(),
+        player_name_for_ai,
+        &cast_names_for_ai,
+    );
+
     let story_id = Uuid::new_v4().to_string();
     let db_path = state.story_db_path(&story_id);
     let _ = fs::create_dir_all(state.story_assets_dir(&story_id));
@@ -520,6 +568,7 @@ pub fn create_story(
         &payload,
         generated_beats.as_deref(),
         Some(&ten_day_script),
+        Some(&initial_edges),
     )?;
     let summary = read_story_summary(&conn, &story_id)?;
     let _ = crate::db::markdown_sync::sync_story_markdown(&conn, &state.story_dir(&story_id));
@@ -708,6 +757,14 @@ pub fn seed_starter_pack(
     Ok(summary)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CastGenResponse {
+    pub cast: Vec<crate::ai::engine::GeneratedCastMember>,
+    pub source: String,
+    pub error: Option<String>,
+    pub latency_ms: Option<u64>,
+}
+
 #[tauri::command]
 pub fn generate_story_cast(
     state: State<'_, AppState>,
@@ -715,15 +772,22 @@ pub fn generate_story_cast(
     description: String,
     genre: String,
     count: usize,
-) -> AppResult<Vec<crate::ai::engine::GeneratedCastMember>> {
+    avoid_names: Option<Vec<String>>,
+) -> AppResult<CastGenResponse> {
     let settings = state
         .settings
         .lock()
         .map_err(|_| AppError::Engine("Lock poisoned".into()))?
         .clone();
-    let (cast, meta) = crate::ai::engine::generate_cast(&settings, &title, &description, &genre, count);
+    let avoid = avoid_names.unwrap_or_default();
+    let (cast, meta) = crate::ai::engine::generate_cast(&settings, &title, &description, &genre, count, &avoid);
     if let Ok(mut coord) = state.coordinator.lock() {
-        coord.record_call(&meta.source, meta.latency_ms, meta.error);
+        coord.record_call(&meta.source, meta.latency_ms, meta.error.clone());
     }
-    Ok(cast)
+    Ok(CastGenResponse {
+        cast,
+        source: meta.source,
+        error: meta.error,
+        latency_ms: meta.latency_ms,
+    })
 }

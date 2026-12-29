@@ -110,7 +110,8 @@ struct JsonStopTracker {
     bool started = false;
     bool in_string = false;
     bool escaped = false;
-    int depth = 0;
+    int obj_depth = 0;
+    int arr_depth = 0;
 
     bool feed(const char* data, int len) {
         if (!enabled) return false;
@@ -119,7 +120,10 @@ struct JsonStopTracker {
             if (!started) {
                 if (c == '{') {
                     started = true;
-                    depth = 1;
+                    obj_depth = 1;
+                } else if (c == '[') {
+                    started = true;
+                    arr_depth = 1;
                 }
                 continue;
             }
@@ -136,11 +140,11 @@ struct JsonStopTracker {
                 continue;
             }
             if (in_string) continue;
-            if (c == '{') depth++;
-            else if (c == '}') {
-                depth--;
-                if (depth == 0) return true;
-            }
+            if (c == '{') obj_depth++;
+            else if (c == '}') obj_depth = std::max(0, obj_depth - 1);
+            else if (c == '[') arr_depth++;
+            else if (c == ']') arr_depth = std::max(0, arr_depth - 1);
+            if (obj_depth == 0 && arr_depth == 0) return true;
         }
         return false;
     }
@@ -331,22 +335,23 @@ std::string run_generation_locked(
 
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
-    // Use repeat_penalty 1.0 for JSON passes (Pass 2 / Story) so keys are never penalized;
-    // mild 1.10 for chat replies (Pass 1).
-    const float rep_penalty = json_stop_mode ? 1.0f : 1.10f;
-    const float freq_penalty = json_stop_mode ? 0.0f : 0.05f;
-    llama_sampler_chain_add(
-        smpl,
-        llama_sampler_init_penalties(llama_vocab_n_tokens(slot.vocab), 64, rep_penalty, freq_penalty, freq_penalty)
-    );
-    if (temperature <= 0.01f) {
-        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    if (temperature <= 0.25f || json_stop_mode) {
+        // Pass 0/2/3 JSON: zero repeat/freq penalty so keys & syntax stay pristine
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(20));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.85f, 1));
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(std::max(temperature, 0.05f)));
     } else {
-        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
-        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
+        // Pass 1 Chat (Gemma 3 baseline): wider 256-token penalty window, NO presence/freq scrambling
+        llama_sampler_chain_add(
+            smpl,
+            llama_sampler_init_penalties(llama_vocab_n_tokens(slot.vocab), 256, 1.09f, 0.0f, 0.0f)
+        );
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(64));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.95f, 1));
+        llama_sampler_chain_add(smpl, llama_sampler_init_min_p(0.01f, 1));
         llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
-        llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
     }
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
     std::string output;
     output.reserve(max_gen * 4);
@@ -512,7 +517,7 @@ Java_com_nazif_statuslocal_LocalLlamaPlugin_nativeLoadSlot(
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     const int threads = n_threads > 0 ? n_threads : 4;
     cparams.n_threads = threads;
-    cparams.n_threads_batch = std::max(threads, 6);
+    cparams.n_threads_batch = threads; // Cap batch threads so UI cores stay responsive
 
     slot.ctx = llama_init_from_model(slot.model, cparams);
     if (!slot.ctx) {

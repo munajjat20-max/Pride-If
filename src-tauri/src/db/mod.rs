@@ -1,5 +1,6 @@
 pub mod markdown_sync;
 pub mod memory;
+pub mod relationships;
 pub mod sanitize;
 pub mod schema;
 

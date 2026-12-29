@@ -124,11 +124,11 @@ export function FeedScreen({
         await onStoryUpdated();
         const tag =
           res.verdict === "pivoted"
-            ? `Pivoted (${res.pivoted_count} upcoming updated)`
+            ? `Pivoted (${res.pivoted_count} updated)`
             : res.verdict === "adapted"
-            ? "Adapted to story"
+            ? "Adapted"
             : "Accepted";
-        showToast(`${tag}: ${res.final_title}`);
+        showToast(`${tag} (${formatEngineLabel(res.engine_source)}): ${res.final_title} — ${res.director_note}`);
       } else {
         const res = await api.triggerEvent(eventDraft.trim() || undefined);
         setEventDraft("");
