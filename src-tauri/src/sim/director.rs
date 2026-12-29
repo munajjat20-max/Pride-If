@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 
-use crate::db::memory::{insert_memory, retrieve_scored_memories, NewMemory};
+use crate::db::memory::retrieve_scored_memories;
 use crate::error::AppResult;
 use crate::models::ClockState;
 use crate::sim::stats::compute_post_engagement;
@@ -228,24 +228,8 @@ pub fn seed_opening_posts(conn: &Connection, clock: &ClockState, player_id: &str
                 params![post_id, rep_id, rtext, clock.game_day, clock.display_label, post_min + 4],
             )?;
         }
-        insert_memory(
-            conn,
-            NewMemory {
-                owner_char_id: id,
-                subject_char_id: Some(player_id),
-                clock,
-                location: Some("Feed"),
-                memory_kind: "episodic",
-                visibility: "public",
-                confidence: 1.0,
-                importance: 3,
-                emotional_salience: 0.25,
-                is_pinned: false,
-                source_event_id: None,
-                source_type: "post",
-                memory_text: &format!("{} posted: {}", name, content),
-            },
-        )?;
+        // Keep opening feed posts out of DM-recalled character_memories so NPCs don't
+        // mash generic feed lines (e.g. "coffee first") into their first private DM reply.
     }
 
     // Seed welcome DM from first NPC so inbox is immediately alive

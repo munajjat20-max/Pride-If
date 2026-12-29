@@ -917,8 +917,12 @@ pub fn send_dm(
         }
 
         let scored = retrieve_scored_memories(conn, &npc_id, &clean_text, clock.elapsed_minutes, 8)?;
-        let memories_block = format_memories_for_prompt(&scored);
-        let first_mem_hint = scored.iter().find(|m| !m.is_pinned).map(|m| m.memory_text.clone());
+        let dm_scored: Vec<_> = scored
+            .into_iter()
+            .filter(|m| m.source_type != "post")
+            .collect();
+        let memories_block = format_memories_for_prompt(&dm_scored);
+        let first_mem_hint = dm_scored.iter().find(|m| !m.is_pinned).map(|m| m.memory_text.clone());
 
         let mut hist_lines = Vec::new();
         {

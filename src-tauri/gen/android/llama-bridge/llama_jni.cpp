@@ -341,11 +341,8 @@ std::string run_generation_locked(
         llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.85f, 1));
         llama_sampler_chain_add(smpl, llama_sampler_init_temp(std::max(temperature, 0.05f)));
     } else {
-        // Pass 1 Chat (Gemma 3 baseline): wider 256-token penalty window, NO presence/freq scrambling
-        llama_sampler_chain_add(
-            smpl,
-            llama_sampler_init_penalties(llama_vocab_n_tokens(slot.vocab), 256, 1.09f, 0.0f, 0.0f)
-        );
+        // Pass 1 Chat (official Google/Unsloth Gemma 3 baseline):
+        // repeat_penalty=1.0 (off) avoids "I, ..." comma stutter and broken grammar on 1B models.
         llama_sampler_chain_add(smpl, llama_sampler_init_top_k(64));
         llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.95f, 1));
         llama_sampler_chain_add(smpl, llama_sampler_init_min_p(0.01f, 1));

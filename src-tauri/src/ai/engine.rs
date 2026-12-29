@@ -221,16 +221,19 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
             .unwrap_or(input.npc_name)
             .to_lowercase();
 
-        // Compact max-3 natural facts (drop raw engine-log lines)
+        // Compact max-3 natural facts (drop raw engine-log lines & random public feed posts)
         let clean_facts: Vec<&str> = input
             .memories_block
             .lines()
             .map(str::trim)
             .filter(|l| {
+                let ll = l.to_ascii_lowercase();
                 !l.is_empty()
                     && !l.contains("(none)")
-                    && !l.to_ascii_lowercase().contains("replied to player's text")
-                    && !l.to_ascii_lowercase().contains("exchanged private messages")
+                    && !ll.contains("replied to player's text")
+                    && !ll.contains("exchanged private messages")
+                    && !ll.contains("posted:")
+                    && !ll.contains("no notable memories yet")
             })
             .take(3)
             .collect();
@@ -703,7 +706,7 @@ pub fn generate_social_post(
             avoid
         );
         let (res, source, latency) =
-            dispatch_llm(settings, &sys, &usr, SOCIAL_POST_GBNF, 170, None);
+            dispatch_story_llm(settings, &sys, &usr, SOCIAL_POST_GBNF, 170, Some(0.85));
         match res {
             Ok(raw) => {
                 if let Some(obj) = extract_json_object(&raw) {
@@ -781,7 +784,7 @@ pub fn generate_post_reply(
             clock.display_label, clock.slot_name, memories_block, player_handle, post_content
         );
         let (res, source, latency) =
-            dispatch_llm(settings, &sys, &usr, POST_REPLY_GBNF, 150, None);
+            dispatch_story_llm(settings, &sys, &usr, POST_REPLY_GBNF, 150, Some(0.80));
         if let Ok(ref raw) = res {
             if let Some(obj) = extract_json_object(&raw) {
                 if let Some(rep) = obj
@@ -840,7 +843,7 @@ pub fn generate_story_beats(
             description,
             cast_names.join(", ")
         );
-        let (res, _, _) = dispatch_llm(settings, sys, &usr, "", 460, Some(0.6));
+        let (res, _, _) = dispatch_story_llm(settings, sys, &usr, "", 460, Some(0.6));
         if let Ok(ref raw) = res {
             if let Some(Value::Array(arr)) = extract_json_value(raw) {
                 let parsed: Vec<GeneratedBeat> = arr
@@ -919,7 +922,7 @@ pub fn evaluate_arc_progress(
             "Beat: {}. Objective: {}. Action: {}",
             beat_title, objective, latest_summary
         );
-        let (res, source, latency) = dispatch_llm(settings, sys, &usr, ARC_EVAL_GBNF, 120, Some(0.25));
+        let (res, source, latency) = dispatch_story_llm(settings, sys, &usr, ARC_EVAL_GBNF, 120, Some(0.25));
         if let Ok(ref raw) = res {
             if let Some(obj) = extract_json_object(&raw) {
                 let d = clamp_i64(obj.get("delta_progress").and_then(|v| v.as_i64()).unwrap_or(default_delta), 0, 35);
@@ -955,7 +958,7 @@ pub fn generate_day_reflection(
     if (settings.mode == "local_http" || settings.mode == "embedded_gguf") && !highlights.is_empty() {
         let sys = "Distill the key fact, mood shift, or plan from these messages into ONE concise bullet (max 22 words). Return ONLY JSON: {\"summary\":\"...\",\"importance\":5..9}.";
         let usr = format!("Character: {}. Day {}. Moments:\n- {}", npc_name, day, highlights.join("\n- "));
-        let (res, _, _) = dispatch_llm(settings, sys, &usr, REFLECTION_GBNF, 120, Some(0.3));
+        let (res, _, _) = dispatch_story_llm(settings, sys, &usr, REFLECTION_GBNF, 120, Some(0.3));
         if let Ok(ref raw) = res {
             if let Some(obj) = extract_json_object(&raw) {
                 if let Some(s) = obj
@@ -984,7 +987,7 @@ pub fn generate_blank_slate_profile(
     if (settings.mode == "local_http" || settings.mode == "embedded_gguf") && !recent_actions.is_empty() {
         let sys = "Infer a 1-2 sentence reputation describing how other characters view this newcomer based ONLY on their actions. Return ONLY JSON: {\"inferred_profile\":\"...\"}.";
         let usr = format!("Actions:\n- {}", recent_actions.join("\n- "));
-        let (res, _, _) = dispatch_llm(settings, sys, &usr, BLANK_SLATE_GBNF, 120, Some(0.35));
+        let (res, _, _) = dispatch_story_llm(settings, sys, &usr, BLANK_SLATE_GBNF, 120, Some(0.35));
         if let Ok(ref raw) = res {
             if let Some(obj) = extract_json_object(&raw) {
                 if let Some(s) = obj
