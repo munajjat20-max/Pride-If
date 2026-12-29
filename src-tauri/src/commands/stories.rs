@@ -742,7 +742,7 @@ pub fn seed_starter_pack(
     let story_id = Uuid::new_v4().to_string();
     let db_path = state.story_db_path(&story_id);
     let _ = fs::create_dir_all(state.story_assets_dir(&story_id));
-    let conn = initialize_story_db(&db_path, &story_id, &payload, None, None)?;
+    let conn = initialize_story_db(&db_path, &story_id, &payload, None, None, None)?;
     let summary = read_story_summary(&conn, &story_id)?;
     let _ = crate::db::markdown_sync::sync_story_markdown(&conn, &state.story_dir(&story_id));
     let mut guard = state

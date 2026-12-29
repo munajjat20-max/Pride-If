@@ -38,7 +38,7 @@ pub fn upsert_relationship_edge(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| derive_relationship_label(aff, tr, ten, romance));
+        .unwrap_or_else(|| derive_relationship_label(aff, tr, ten, romance).to_string());
 
     conn.execute(
         "INSERT INTO relationships (char_a_id, char_b_id, affinity, trust, tension, label, romance_state, last_interaction_min)
