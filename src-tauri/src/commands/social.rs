@@ -1135,16 +1135,19 @@ pub fn send_dm(
         params![clock.elapsed_minutes, gen.reply, thread_id],
     )?;
 
-    // Every 10 messages in this thread, compact recent exchange into a reflection summary
-    // stored in character_memories (synced into characters/<Name>.md Long-Term Summary).
-    let thread_msg_count: i64 = conn
+    // Every 10 MEANINGFUL messages in this thread (skip pure fillers), compact recent exchange
+    // into a concise reflection bullet and roll old reflections so count stays <= 6.
+    let meaningful_msg_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM dm_messages WHERE thread_id = ?1",
+            "SELECT COUNT(*) FROM dm_messages
+             WHERE thread_id = ?1
+               AND LENGTH(TRIM(content)) > 4
+               AND LOWER(TRIM(content)) NOT IN ('hey','hi','hello','yo','sup','ok','okay','yes','yeah','yep','no','nope','nah','really','really?','seriously','seriously?','lol','lmao','cool','nice','sure','true','same','huh','huh?','wait','what','wyd','idk')",
             params![thread_id],
             |r| r.get(0),
         )
         .unwrap_or(0);
-    if thread_msg_count > 0 && thread_msg_count % 10 == 0 {
+    if !is_filler && meaningful_msg_count > 0 && meaningful_msg_count % 10 == 0 {
         let mut last_lines: Vec<String> = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT c.name, m.content FROM dm_messages m JOIN characters c ON c.id = m.sender_id
@@ -1166,8 +1169,8 @@ pub fn send_dm(
                 clock.game_day,
                 &last_lines,
             );
-            let compact = format!("Chat recap (msg {}): {}", thread_msg_count, summary_text);
-            let _ = insert_memory(
+            let compact = format!("Chat recap ({} turns): {}", meaningful_msg_count, summary_text);
+            if let Ok(new_ref_id) = insert_memory(
                 conn,
                 NewMemory {
                     owner_char_id: &npc_id,
@@ -1184,7 +1187,24 @@ pub fn send_dm(
                     source_type: "dm",
                     memory_text: &compact,
                 },
-            );
+            ) {
+                // Keep at most 6 active reflection bullets per character to bound prompt tokens
+                let _ = conn.execute(
+                    "UPDATE character_memories
+                     SET superseded_by_id = ?1
+                     WHERE owner_char_id = ?2
+                       AND memory_kind = 'reflection'
+                       AND superseded_by_id IS NULL
+                       AND id NOT IN (
+                           SELECT id FROM character_memories
+                           WHERE owner_char_id = ?2
+                             AND memory_kind = 'reflection'
+                             AND superseded_by_id IS NULL
+                           ORDER BY id DESC LIMIT 6
+                       )",
+                    params![new_ref_id, npc_id],
+                );
+            }
         }
     }
 

@@ -299,7 +299,7 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
             format!("\nSocial circle: {}", truncate_chars(input.rel_triangle_slice.trim(), 220))
         };
 
-        // Expanded texting-game coordinator prompt (mirrors main_prompt.md + mainstory.md + <Name>.md)
+        // Positive-only closed-world texting simulation prompt (avoids contrastive negation triggers on 1B models)
         let energy_note = if input.was_asleep_breakthrough {
             "Energy: just woken up, sleepy and groggy."
         } else if input.clock.hour >= 23 || input.clock.hour < 5 {
@@ -308,7 +308,7 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
             "Energy: awake and present."
         };
         let chat_system = format!(
-            "You are coordinating a fictional texting game and playing ONLY as {} (@{}, {}). You are NOT an AI assistant or tutor.\n\n[CHARACTER SHEET]\nBio: {}\nPersonality & voice: {}\nCurrent relationship with them: {} (affinity {}, trust {})\n{}\n{}\n{}{}{}{}\nTime: {} {}.\n\n[HOW TO TEXT]\n- Stay strictly in character as {}. Never break character or speak like a helpful AI.\n- Text like a real human on a phone: casual, natural, mostly lowercase, 1-2 short sentences (4-22 words). No em-dashes, bullet points, or corporate buzzwords.\n- Follow the player's lead and any active story events/twists above immediately.\n- React naturally and humanly to flirting, affection, and romance based on your relationship status, trust, mood, and energy level — don't give stiff bot refusals when it fits the character and relationship.\n- If they bring up something random (coding, trivia, homework), react how {} actually would (tease, act confused, or brush it off) instead of explaining it.",
+            "Closed-world texting simulation. Continue strictly in first-person as {} (@{}, {}).\n\n[CHARACTER SHEET]\nBio: {}\nVoice & attitude: {}\nRelationship with them: {} (affinity {}, trust {})\n{}\n{}\n{}{}{}{}\nTime: {} {}.\n\n[STYLE]\n- Write strictly as {} replying from their phone: casual lowercase texts, 1-2 short sentences (4-22 words), natural human tone and punctuation.\n- Stay grounded in active story events, mood, trust, and energy level.\n- Respond naturally to affection, flirting, conflict, or randomness strictly as {} would feel and talk.",
             input.npc_name,
             input.npc_handle,
             input.npc_gender,
@@ -337,7 +337,7 @@ pub fn generate_dm_reply(settings: &EngineSettings, input: DmGenInput<'_>) -> Dm
         }
         roles.push("user".to_string());
         contents.push(format!(
-            "{}\n[text back in character as {}, casual 1-2 short sentences, no assistant tone]",
+            "{}\n[reply as {}, casual lowercase phone text, 1-2 short sentences]",
             input.player_message.trim(),
             input.npc_name
         ));
@@ -953,7 +953,7 @@ pub fn generate_day_reflection(
     highlights: &[String],
 ) -> (String, i64) {
     if (settings.mode == "local_http" || settings.mode == "embedded_gguf") && !highlights.is_empty() {
-        let sys = "Summarize what changed in this character's perspective over the day in ONE concise sentence. Return ONLY JSON: {\"summary\":\"...\",\"importance\":5..9}.";
+        let sys = "Distill the key fact, mood shift, or plan from these messages into ONE concise bullet (max 22 words). Return ONLY JSON: {\"summary\":\"...\",\"importance\":5..9}.";
         let usr = format!("Character: {}. Day {}. Moments:\n- {}", npc_name, day, highlights.join("\n- "));
         let (res, _, _) = dispatch_llm(settings, sys, &usr, REFLECTION_GBNF, 120, Some(0.3));
         if let Ok(ref raw) = res {
